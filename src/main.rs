@@ -63,6 +63,15 @@ fn dirs_config_dir() -> anyhow::Result<PathBuf> {
     anyhow::bail!("could not determine a config directory (no HOME/USERPROFILE set)")
 }
 
+// Whatever the file holds, usable token or not. A revoked token has to be
+// re-claimed, and that must not throw away the rest: Plex identifies this
+// device by client_identifier, so a fresh one shows up as a second player
+// alongside a dead one.
+fn partial_config() -> Option<Config> {
+    let text = std::fs::read_to_string(config_path().ok()?).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
 fn load_config() -> Option<Config> {
     let path = config_path().ok()?;
     let text = std::fs::read_to_string(path).ok()?;
@@ -150,8 +159,18 @@ async fn claim_exchange(
 }
 
 // Interactive first-run setup: claim code, player name, server address.
-async fn first_run_setup(client: &reqwest::Client) -> anyhow::Result<Config> {
-    println!("First run — let's link this player to your Plex account.\n");
+async fn first_run_setup(
+    client: &reqwest::Client,
+    prior: Option<Config>,
+) -> anyhow::Result<Config> {
+    // Re-claiming after a revoked token is not a first run; only the token
+    // and the account behind it are being replaced.
+    let prior = prior.unwrap_or_default();
+    if prior.token.is_empty() && !prior.server_url.is_empty() {
+        println!("The stored token is gone or was revoked. Claiming this player again.\n");
+    } else {
+        println!("First run — let's link this player to your Plex account.\n");
+    }
     println!("1. Open https://plex.tv/claim in a browser and sign in.");
     println!("2. Copy the claim code shown there (starts with \"claim-\").\n");
 
@@ -159,12 +178,28 @@ async fn first_run_setup(client: &reqwest::Client) -> anyhow::Result<Config> {
     let (token, user_id) = claim_exchange(client, &claim_code).await?;
     println!("Linked.\n");
 
-    let mut player_name = prompt("Player name (as it should appear in Plexamp) [RustAmp]: ")?;
+    let name_default = if prior.player_name.is_empty() {
+        "RustAmp".to_string()
+    } else {
+        prior.player_name
+    };
+    let mut player_name = prompt(&format!(
+        "Player name (as it should appear in Plexamp) [{name_default}]: "
+    ))?;
     if player_name.is_empty() {
-        player_name = "RustAmp".to_string();
+        player_name = name_default;
     }
 
-    let mut server_url = prompt("Plex server URL (e.g. http://192.168.1.50:32400): ")?;
+    let mut server_url = if prior.server_url.is_empty() {
+        prompt("Plex server URL (e.g. http://192.168.1.50:32400): ")?
+    } else {
+        let v = prompt(&format!("Plex server URL [{}]: ", prior.server_url))?;
+        if v.is_empty() {
+            prior.server_url.clone()
+        } else {
+            v
+        }
+    };
     while server_url.is_empty() {
         server_url = prompt("Plex server URL: ")?;
     }
@@ -486,6 +521,32 @@ async fn fetch_full_queue(
 fn is_windowed(mc: &MetadataContainer) -> bool {
     mc.play_queue_total_count
         .is_some_and(|total| (mc.metadata.len() as u64) < total)
+}
+
+// A rejected token or a server we cannot reach fails every listing and every
+// thumbnail at once, so logging each one would bury the message — but saying
+// nothing is worse: the web UI just renders empty and stderr stays silent
+// while phone-driven playback keeps working on the controller's own token,
+// which makes a dead config look like a broken front end. Report each distinct
+// failure once a minute.
+fn report_pms_failure(what: &str, detail: &str, url: &str) {
+    static LAST: OnceLock<Mutex<std::collections::HashMap<String, std::time::Instant>>> =
+        OnceLock::new();
+    let mut seen = LAST.get_or_init(Default::default).lock().unwrap();
+    let key = format!("{what}/{detail}");
+    if seen.get(&key).is_some_and(|at| at.elapsed() < Duration::from_secs(60)) {
+        return;
+    }
+    if seen.len() > 32 {
+        seen.clear();
+    }
+    seen.insert(key, std::time::Instant::now());
+    eprintln!("{what} failed: {detail} — {}", redact(url));
+    if detail.starts_with("401") || detail.starts_with("403") {
+        eprintln!(
+            "  The stored Plex token was rejected. Clear the \"token\" value in the config file and restart to claim this player again; browsing and artwork stay empty until then."
+        );
+    }
 }
 
 fn redact(url: &str) -> String {
@@ -2437,8 +2498,12 @@ const LISTING_TTL = 5 * 60 * 1000;
 async function listing(url) {
   const hit = listings.get(url);
   if (hit && Date.now() - hit.at < LISTING_TTL) return hit.data;
-  const data = await (await fetch(url)).json();
-  listings.set(url, { at: Date.now(), data });
+  const r = await fetch(url);
+  // Surface what the server said. Parsing an error page as JSON used to throw
+  // a SyntaxError that named neither the request nor the reason.
+  if (!r.ok) throw new Error(`${r.status}: ${(await r.text()).slice(0, 200)}`);
+  const data = await r.json();
+  listings.set(url, { at: Date.now(), data });   // only successes are cached
   return data;
 }
 
@@ -2481,7 +2546,13 @@ function setHero(html) { $("hero").innerHTML = html || ""; }
 async function showSections() {
   const my = navId;
   setHero("");
-  const items = await listing("/api/sections");
+  let items;
+  setBusy(true);
+  // This is the first thing the UI loads. Without a catch here a server that
+  // cannot read the library left the page empty and said nothing.
+  try { items = await listing("/api/sections"); }
+  catch (e) { return toast(`Could not read the library — ${e.message || e}`); }
+  finally { setBusy(false); }
   if (stale(my)) return;
   if (items.length === 1) return go(items[0].title, () => showSection(items[0].key));
   const g = document.createElement("div"); g.className = "grid";
@@ -3126,8 +3197,22 @@ async fn cached_listing(state: &AppState, path: &str) -> axum::response::Respons
             }
             Err(e) => err_response(e.into()),
         },
-        Ok(resp) => (StatusCode::BAD_GATEWAY, format!("PMS returned {}", resp.status())).into_response(),
-        Err(e) => err_response(e.into()),
+        Ok(resp) => {
+            let status = resp.status();
+            report_pms_failure("library listing", &status.to_string(), &url);
+            let body = resp.text().await.unwrap_or_default();
+            let body: String = body.trim().chars().take(200).collect();
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("PMS returned {status}: {body}"),
+            )
+                .into_response()
+        }
+        Err(e) => {
+            let e = anyhow::Error::from(e);
+            report_pms_failure("library listing", &format!("{e:#}"), &url);
+            err_response(e)
+        }
     }
 }
 
@@ -3734,7 +3819,11 @@ async fn apply_edit_response(
 }
 
 fn err_response(e: anyhow::Error) -> axum::response::Response {
-    (StatusCode::BAD_GATEWAY, e.to_string()).into_response()
+    // {e:#}, not to_string(): the web UI shows this text verbatim, and
+    // "error sending request for url (http://host:32400/...)" on its own does
+    // not say whether that was DNS, a refused connection or a timeout. The
+    // source chain is the whole diagnosis.
+    (StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response()
 }
 
 // ---- Browser UI API ----
@@ -4363,7 +4452,16 @@ async fn thumb_handler(
                 Err(_) => StatusCode::BAD_GATEWAY.into_response(),
             }
         }
-        _ => StatusCode::NOT_FOUND.into_response(),
+        // The browser replaces a thumb it cannot fetch with a placeholder, so
+        // a whole library of missing artwork is invisible unless we say so.
+        Ok(resp) => {
+            report_pms_failure("artwork", &resp.status().to_string(), &url);
+            StatusCode::NOT_FOUND.into_response()
+        }
+        Err(e) => {
+            report_pms_failure("artwork", &format!("{:#}", anyhow::Error::from(e)), &url);
+            StatusCode::BAD_GATEWAY.into_response()
+        }
     }
 }
 
@@ -4794,8 +4892,14 @@ async fn main() -> anyhow::Result<()> {
             cfg
         }
         None => {
-            CLIENT_IDENTIFIER.set(Uuid::new_v4().to_string()).ok();
-            let cfg = first_run_setup(&client).await?;
+            let prior = partial_config();
+            let id = prior
+                .as_ref()
+                .map(|c| c.client_identifier.clone())
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            CLIENT_IDENTIFIER.set(id).ok();
+            let cfg = first_run_setup(&client, prior).await?;
             save_config(&cfg)?;
             println!("Saved config to {:?}", config_path()?);
             cfg
@@ -4810,6 +4914,20 @@ async fn main() -> anyhow::Result<()> {
             String::new()
         }
     };
+
+    // /identity needs no token, so reaching the server says nothing about
+    // whether we may read it. Ask for something that does require the token:
+    // if it is stale, every browse and every thumbnail will fail while
+    // playback the phone starts keeps working on the phone's own token, and
+    // the symptom reads as a broken web UI rather than a dead credential.
+    if let Err(e) = fetch_sections(&client, &cfg.server_url, &cfg.token).await {
+        eprintln!("cannot read the library from {}: {e:#}", cfg.server_url);
+        eprintln!(
+            "  Browsing and artwork in the web UI will be empty until this is fixed, while playback the phone starts keeps working on the address the phone supplies.
+  If the connection was refused, the server has most likely moved: correct \"server_url\" in {:?}. If it was rejected, clear \"token\" there and restart to claim again.",
+            config_path()?
+        );
+    }
 
     spawn_registration_task(client.clone(), cfg.clone());
 
