@@ -754,6 +754,336 @@ async fn fetch_server_machine_id(
     Ok(r.media_container.machine_identifier)
 }
 
+// ---------- Internet radio (radio-browser.info) ----------
+//
+// Nothing here touches Plex. radio-browser asks clients to send a descriptive
+// User-Agent and to report a listen when playback starts, so these requests
+// get their own builder rather than plex_headers().
+
+const RADIO_BOOTSTRAP: &str = "https://all.api.radio-browser.info";
+
+// The API is served by a pool of mirrors whose names change. The documented
+// approach is to take the list, shuffle it, and fall through to the next entry
+// on failure, which is what radio_get does.
+static RADIO_HOSTS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+#[derive(Deserialize)]
+struct RadioServer {
+    name: String,
+}
+
+fn radio_request(client: &reqwest::Client, url: &str) -> reqwest::RequestBuilder {
+    client
+        .get(url)
+        .header("User-Agent", format!("{PRODUCT_NAME}/{VERSION}"))
+        .header("Accept", "application/json")
+}
+
+async fn radio_hosts(client: &reqwest::Client) -> Vec<String> {
+    let cell = RADIO_HOSTS.get_or_init(Default::default);
+    {
+        let cached = cell.lock().unwrap();
+        if !cached.is_empty() {
+            return cached.clone();
+        }
+    }
+    let listed: Vec<RadioServer> =
+        match radio_request(client, &format!("{RADIO_BOOTSTRAP}/json/servers"))
+            .send()
+            .await
+        {
+            Ok(r) if r.status().is_success() => r.json().await.unwrap_or_default(),
+            _ => Vec::new(),
+        };
+    let mut hosts: Vec<String> = listed
+        .into_iter()
+        .map(|s| format!("https://{}", s.name))
+        .collect();
+    hosts.sort();
+    hosts.dedup();
+    // Shuffle so load spreads across mirrors rather than every client hammering
+    // whichever one the list happens to return first.
+    for i in (1..hosts.len()).rev() {
+        hosts.swap(i, rand_below(i + 1));
+    }
+    // The bootstrap name is itself a round-robin over the pool, so it is a
+    // reasonable last resort if the server list could not be read.
+    hosts.push(RADIO_BOOTSTRAP.to_string());
+    *cell.lock().unwrap() = hosts.clone();
+    hosts
+}
+
+async fn radio_get<T: serde::de::DeserializeOwned>(
+    client: &reqwest::Client,
+    path: &str,
+) -> anyhow::Result<T> {
+    let mut last = anyhow::anyhow!("no radio-browser server answered");
+    for host in radio_hosts(client).await {
+        let url = format!("{host}{path}");
+        match radio_request(client, &url).send().await {
+            Ok(r) if r.status().is_success() => match r.json::<T>().await {
+                Ok(v) => return Ok(v),
+                Err(e) => last = e.into(),
+            },
+            Ok(r) => last = anyhow::anyhow!("{} from {host}", r.status()),
+            Err(e) => last = e.into(),
+        }
+    }
+    Err(last)
+}
+
+// Passed through to the browser as-is, so the field names are the API's.
+#[derive(Deserialize, Serialize, Debug, Clone, Default)]
+struct Station {
+    stationuuid: String,
+    name: String,
+    #[serde(default)]
+    url: String,
+    // Playlists and redirects already followed; this is the one to play.
+    #[serde(default)]
+    url_resolved: String,
+    #[serde(default)]
+    favicon: String,
+    #[serde(default)]
+    codec: String,
+    #[serde(default)]
+    bitrate: u32,
+    #[serde(default)]
+    countrycode: String,
+    #[serde(default)]
+    tags: String,
+    #[serde(default)]
+    homepage: String,
+    // 1 when the station streams HLS, which Symphonia cannot read at all.
+    #[serde(default)]
+    hls: u32,
+}
+
+fn playable(s: &Station) -> bool {
+    // HLS is a playlist of segments, not a stream we can decode. Everything
+    // else is worth offering: the codec field is only as good as the last
+    // check, so let playback decide rather than filtering on a guess.
+    s.hls == 0 && !s.url_resolved.is_empty()
+}
+
+// A live stream has no end, so it cannot go through fetch_track_bytes, which
+// waits for the body to finish. Instead the downloader runs as an async task
+// and fills a bounded buffer that the player thread drains. Bounded because an
+// endless stream would otherwise grow until the process died.
+//
+// The player thread blocking on this is a deliberate exception to "the player
+// thread never touches the network": it is reading memory, and a stall is
+// capped by STREAM_STALL so a dead stream ends rather than wedging the
+// transport controls forever.
+const STREAM_CAP: usize = 512 * 1024;
+const STREAM_PREBUFFER: usize = 96 * 1024;
+const STREAM_STALL: Duration = Duration::from_secs(8);
+
+#[derive(Default)]
+struct RadioStream {
+    audio: Mutex<std::collections::VecDeque<u8>>,
+    cv: std::sync::Condvar,
+    // Set when the downloader stops for any reason; the reader then drains
+    // what is left and reports EOF.
+    done: std::sync::atomic::AtomicBool,
+    // Raised to ask the downloader to stop, when playback moves on.
+    cancel: std::sync::atomic::AtomicBool,
+}
+
+impl RadioStream {
+    fn push(&self, bytes: &[u8]) {
+        let mut buf = self.audio.lock().unwrap();
+        // Drop the oldest audio rather than block the downloader: falling
+        // behind means the listener hears a gap, not that the socket stalls.
+        let overflow = (buf.len() + bytes.len()).saturating_sub(STREAM_CAP);
+        if overflow > 0 {
+            let drop = overflow.min(buf.len());
+            buf.drain(..drop);
+        }
+        buf.extend(bytes.iter().copied());
+        self.cv.notify_all();
+    }
+
+    fn finish(&self) {
+        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.cv.notify_all();
+    }
+
+    fn buffered(&self) -> usize {
+        self.audio.lock().unwrap().len()
+    }
+}
+
+// Forward-only: a live stream cannot seek. Verified that Symphonia never asks
+// to - it probes and decodes MP3/AAC without a single seek - so `tell` is the
+// only thing this has to answer honestly.
+struct RadioReader {
+    stream: Arc<RadioStream>,
+    pos: u64,
+}
+
+impl std::io::Read for RadioReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        let mut buf = self.stream.audio.lock().unwrap();
+        let deadline = std::time::Instant::now() + STREAM_STALL;
+        while buf.is_empty() {
+            if self.stream.done.load(std::sync::atomic::Ordering::SeqCst) {
+                return Ok(0); // genuine end of stream
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "radio stream stalled",
+                ));
+            }
+            let (b, _) = self
+                .stream
+                .cv
+                .wait_timeout(buf, Duration::from_millis(250))
+                .unwrap();
+            buf = b;
+        }
+        let n = out.len().min(buf.len());
+        for (slot, byte) in out.iter_mut().zip(buf.drain(..n)) {
+            *slot = byte;
+        }
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+
+impl std::io::Seek for RadioReader {
+    fn seek(&mut self, from: std::io::SeekFrom) -> std::io::Result<u64> {
+        match from {
+            std::io::SeekFrom::Current(0) => Ok(self.pos),
+            std::io::SeekFrom::Start(n) if n == self.pos => Ok(self.pos),
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "a live stream cannot seek",
+            )),
+        }
+    }
+}
+
+// ICY interleaves metadata into the audio: every `metaint` bytes there is a
+// length byte, then that many 16-byte blocks of text, null padded. Leaving it
+// in does not fail loudly - MP3 resyncs past it - it just adds a glitch every
+// metaint bytes, so it has to come out.
+fn icy_title(block: &[u8]) -> Option<String> {
+    let text = String::from_utf8_lossy(block);
+    let text = text.trim_end_matches('\0');
+    let start = text.find("StreamTitle=")? + "StreamTitle=".len();
+    let rest = text[start..].trim_start();
+    let quote = rest.chars().next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    let end = rest[1..].find(quote)? + 1;
+    let title = rest[1..end].trim().to_string();
+    (!title.is_empty()).then_some(title)
+}
+
+// Pulls the stream into the buffer, taking ICY metadata out of the audio as it
+// goes and publishing each new title. Runs until the stream ends, errors, or
+// playback moves on and raises `cancel`.
+//
+// reqwest's bytes_stream() needs the "stream" feature, which this build does
+// not enable; chunk() does the same job with what is already compiled in.
+async fn pump_radio(
+    client: reqwest::Client,
+    url: String,
+    stream: Arc<RadioStream>,
+    status: SharedStatus,
+) {
+    let sent = client
+        .get(&url)
+        .header("User-Agent", format!("{PRODUCT_NAME}/{VERSION}"))
+        .header("Icy-MetaData", "1")
+        .send()
+        .await;
+    let mut resp = match sent {
+        Ok(r) if r.status().is_success() => r,
+        Ok(r) => {
+            eprintln!("radio: {} for {}", r.status(), redact(&url));
+            stream.finish();
+            return;
+        }
+        Err(e) => {
+            eprintln!("radio: {e:#}");
+            stream.finish();
+            return;
+        }
+    };
+    // Absent when the station ignores the request, in which case the body is
+    // pure audio and there is nothing to strip.
+    let metaint: usize = resp
+        .headers()
+        .get("icy-metaint")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+
+    let mut until_meta = metaint;
+    let mut pending: Option<usize> = None;
+    let mut meta = Vec::new();
+
+    loop {
+        if stream.cancel.load(std::sync::atomic::Ordering::SeqCst) {
+            break;
+        }
+        let chunk = match resp.chunk().await {
+            Ok(Some(c)) => c,
+            Ok(None) => break, // the station closed the connection
+            Err(e) => {
+                eprintln!("radio: stream ended: {e:#}");
+                break;
+            }
+        };
+        let mut i = 0usize;
+        while i < chunk.len() {
+            if let Some(remaining) = pending {
+                let take = remaining.min(chunk.len() - i);
+                meta.extend_from_slice(&chunk[i..i + take]);
+                i += take;
+                if take == remaining {
+                    pending = None;
+                    if let Some(t) = icy_title(&meta) {
+                        set_radio_title(&status, t);
+                    }
+                    meta.clear();
+                    until_meta = metaint;
+                } else {
+                    pending = Some(remaining - take);
+                }
+                continue;
+            }
+            if metaint > 0 && until_meta == 0 {
+                // One length byte, counted in 16-byte blocks; zero means the
+                // title has not changed.
+                let len = chunk[i] as usize * 16;
+                i += 1;
+                if len == 0 {
+                    until_meta = metaint;
+                } else {
+                    pending = Some(len);
+                }
+                continue;
+            }
+            let take = if metaint > 0 {
+                until_meta.min(chunk.len() - i)
+            } else {
+                chunk.len() - i
+            };
+            stream.push(&chunk[i..i + take]);
+            i += take;
+            if metaint > 0 {
+                until_meta -= take;
+            }
+        }
+    }
+    stream.finish();
+}
+
 // ---------- Background playback thread ----------
 //
 // Playback goes through the audio module (direct ALSA on Linux, cpal
@@ -822,6 +1152,13 @@ enum PlayerCmd {
     // The player holds its own copy of each track, so a rating set from the
     // UI has to be reflected there or the next status poll undoes it.
     SetRating(String, f32),
+    // Switches to an internet radio stream. The queue is left alone; radio is
+    // a separate mode, not a queue entry.
+    PlayRadio {
+        name: String,
+        favicon: String,
+        stream: Arc<RadioStream>,
+    },
     Stop,
 }
 
@@ -848,6 +1185,15 @@ struct TrackInfo {
 }
 
 #[derive(Clone, Serialize, Default)]
+struct RadioNow {
+    name: String,
+    favicon: String,
+    // Whatever the station last said it was playing, via ICY metadata.
+    title: Option<String>,
+    paused: bool,
+}
+
+#[derive(Clone, Serialize, Default)]
 struct PlayerStatus {
     queue: Vec<TrackInfo>,
     current_index: Option<usize>,
@@ -858,6 +1204,11 @@ struct PlayerStatus {
     volume: u8,
     // 0 off, 1 this track, 2 the queue.
     repeat: u8,
+    // Set while an internet radio stream is playing. Deliberately separate
+    // from `state` and the queue: radio has no Plex play queue, and a timeline
+    // claiming to play with no playQueueID is what makes controllers stop the
+    // player (decision 2). So Plex sees us idle and this drives the web UI.
+    radio: Option<RadioNow>,
     // Picks the next track at random from the queue instead of taking the
     // one after this. The queue itself keeps its order.
     shuffle: bool,
@@ -934,6 +1285,31 @@ fn set_repeat(status: &SharedStatus, repeat: u8) {
     let mut s = status.lock().unwrap();
     s.repeat = repeat;
     s.generation += 1;
+}
+
+fn set_radio(status: &SharedStatus, now: Option<RadioNow>) {
+    let mut s = status.lock().unwrap();
+    s.radio = now;
+    s.generation += 1;
+}
+
+fn set_radio_title(status: &SharedStatus, title: String) {
+    let mut s = status.lock().unwrap();
+    if let Some(r) = s.radio.as_mut() {
+        if r.title.as_deref() == Some(title.as_str()) {
+            return;
+        }
+        r.title = Some(title);
+        s.generation += 1;
+    }
+}
+
+fn set_radio_paused(status: &SharedStatus, paused: bool) {
+    let mut s = status.lock().unwrap();
+    if let Some(r) = s.radio.as_mut() {
+        r.paused = paused;
+        s.generation += 1;
+    }
 }
 
 fn set_shuffle(status: &SharedStatus, shuffle: bool) {
@@ -1058,12 +1434,174 @@ fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
         let mut volume: u8 = 100;
         let mut repeat: u8 = 0;
         let mut shuffle = false;
+        // A tuned-in station, played instead of the queue until it is stopped
+        // or something starts queue playback again.
+        let mut radio: Option<(String, String, Arc<RadioStream>)> = None;
         // Indices already played this shuffle pass, so every track gets a turn
         // before any repeats. Reset whenever the queue itself changes.
         let mut played: std::collections::HashSet<usize> = Default::default();
         let mut pending_seek_ms: u64 = 0;
 
         'outer: loop {
+            // ---- Internet radio ----
+            if let Some((name, favicon, stream)) = radio.take() {
+                set_radio(
+                    &status,
+                    Some(RadioNow {
+                        name: name.clone(),
+                        favicon: favicon.clone(),
+                        title: None,
+                        paused: false,
+                    }),
+                );
+                // Let some audio arrive before probing, or the decoder reads an
+                // empty stream and gives up before the first bytes land.
+                let began = std::time::Instant::now();
+                while stream.buffered() < STREAM_PREBUFFER
+                    && !stream.done.load(std::sync::atomic::Ordering::SeqCst)
+                    && began.elapsed() < STREAM_STALL
+                {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+
+                let reader = RadioReader {
+                    stream: stream.clone(),
+                    pos: 0,
+                };
+                let decoded = match rodio::Decoder::new(reader) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        eprintln!("radio: cannot decode {name}: {e}");
+                        stream.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                        set_radio(&status, None);
+                        continue;
+                    }
+                };
+                let (src_rate, src_channels) = (decoded.sample_rate(), decoded.channels());
+                let (mut out, out_rate, out_channels) = match audio::open(src_rate, src_channels) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        eprintln!("could not open audio output: {e}");
+                        stream.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                        set_radio(&status, None);
+                        continue;
+                    }
+                };
+                let mut source: Box<dyn Iterator<Item = f32>> =
+                    if out_rate != src_rate || out_channels != src_channels {
+                        Box::new(rodio::source::UniformSourceIterator::new(
+                            decoded,
+                            out_channels,
+                            out_rate,
+                        ))
+                    } else {
+                        Box::new(decoded)
+                    };
+
+                let mut buf = [0i16; 4096];
+                let mut held = false;
+                let mut next_queue: Option<PlayerCmd> = None;
+                'radio: loop {
+                    loop {
+                        match rx.try_recv() {
+                            Ok(PlayerCmd::Pause) if !held => {
+                                held = true;
+                                // The stream keeps arriving and the buffer drops
+                                // its oldest audio, so resuming rejoins near live
+                                // rather than replaying a backlog.
+                                out.discard();
+                                set_radio_paused(&status, true);
+                            }
+                            Ok(PlayerCmd::Resume) if held => {
+                                held = false;
+                                out.resume();
+                                set_radio_paused(&status, false);
+                            }
+                            Ok(PlayerCmd::PlayPause) => {
+                                held = !held;
+                                if held {
+                                    out.discard();
+                                } else {
+                                    out.resume();
+                                }
+                                set_radio_paused(&status, held);
+                            }
+                            Ok(PlayerCmd::SetVolume(v)) => {
+                                volume = v.min(100);
+                                let mut st = status.lock().unwrap();
+                                st.volume = volume;
+                                st.generation += 1;
+                            }
+                            Ok(PlayerCmd::Stop) => break 'radio,
+                            Ok(PlayerCmd::PlayRadio {
+                                name: n,
+                                favicon: f,
+                                stream: st,
+                            }) => {
+                                radio = Some((n, f, st));
+                                break 'radio;
+                            }
+                            // Queue playback wins: stop radio and let the outer
+                            // loop take the command once we are out of here.
+                            Ok(cmd @ PlayerCmd::PlayQueue { .. }) => {
+                                next_queue = Some(cmd);
+                                break 'radio;
+                            }
+                            Ok(_) => {}
+                            Err(std_mpsc::TryRecvError::Empty) => break,
+                            Err(std_mpsc::TryRecvError::Disconnected) => break 'radio,
+                        }
+                    }
+                    if held {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue 'radio;
+                    }
+                    let gain = {
+                        let v = volume as f32 / 100.0;
+                        v * v
+                    };
+                    let mut n = 0;
+                    while n < buf.len() {
+                        match source.next() {
+                            Some(sample) => {
+                                buf[n] = ((sample * gain).clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                                n += 1;
+                            }
+                            None => break,
+                        }
+                    }
+                    if n == 0 {
+                        break 'radio; // stream ended, or stalled past its deadline
+                    }
+                    if let Err(e) = out.write(&buf[..n]) {
+                        eprintln!("audio write error: {e}");
+                        break 'radio;
+                    }
+                }
+                out.discard();
+                stream.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                set_radio(&status, None);
+                if let Some(PlayerCmd::PlayQueue {
+                    serial,
+                    tracks,
+                    start_index,
+                    start_offset_ms,
+                    info: new_info,
+                    paused: start_paused,
+                }) = next_queue
+                {
+                    queue = tracks;
+                    info = new_info;
+                    current_index = start_index;
+                    pending_seek_ms = start_offset_ms;
+                    paused = start_paused;
+                    played.clear();
+                    set_serial(&status, serial);
+                    set_status(&status, &queue, Some(current_index), paused, volume, &info);
+                }
+                continue;
+            }
+
             let idle = queue.is_empty() || current_index >= queue.len();
             let waiting_bytes = !idle && queue[current_index].bytes.is_none();
 
@@ -1146,6 +1684,13 @@ fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
                         }
                         let idx = if idle { None } else { Some(current_index) };
                         set_status(&status, &queue, idx, paused, volume, &info);
+                    }
+                    Ok(PlayerCmd::PlayRadio {
+                        name,
+                        favicon,
+                        stream,
+                    }) => {
+                        radio = Some((name, favicon, stream));
                     }
                     Ok(PlayerCmd::Stop) => {
                         queue.clear();
@@ -1327,6 +1872,14 @@ fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
                                 t.user_rating = (rating >= 0.0).then_some(rating);
                             }
                             set_status(&status, &queue, Some(current_index), paused, volume, &info);
+                        }
+                        Ok(PlayerCmd::PlayRadio {
+                            name,
+                            favicon,
+                            stream,
+                        }) => {
+                            radio = Some((name, favicon, stream));
+                            break 'track TrackOutcome::Stopped;
                         }
                         Ok(PlayerCmd::Stop) => break 'track TrackOutcome::Stopped,
                         Ok(PlayerCmd::SetBytes(index, b)) => {
@@ -1632,6 +2185,18 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   .tab.on { background: var(--accent); color: #111; font-weight: 700; }
   .viewbar .btn { margin-left: auto; }
 
+  /* Radio */
+  .radiobar { display: flex; align-items: center; gap: 10px; margin: 0 0 14px; }
+  .radiobar input {
+    background: var(--panel-2); border: 1px solid #2a2a2e; color: var(--text);
+    border-radius: 999px; padding: 8px 14px; font-size: 14px; width: 280px;
+    max-width: 60vw; outline: none;
+  }
+  .radiobar input:focus { border-color: var(--accent); }
+  .radiobar input::placeholder { color: var(--muted); }
+  .radiobar .hint { color: var(--muted); font-size: 13px; }
+  .tracks li.station .d { font-size: 12px; }
+
   /* Search */
   #q {
     margin-left: auto; flex: none; width: 240px; max-width: 40vw;
@@ -1935,7 +2500,8 @@ let sectionView = "artists";
 async function showSection(key, view) {
   if (view) sectionView = view;
   const my = ++navId;
-  const load = { artists: sectionArtists, albums: sectionAlbums, songs: sectionSongs }[sectionView];
+  const load = { artists: sectionArtists, albums: sectionAlbums, songs: sectionSongs,
+                 radio: sectionRadio }[sectionView];
   let body;
   setBusy(true);
   // Leave the previous view on screen while this loads, rather than blanking
@@ -1950,12 +2516,15 @@ async function showSection(key, view) {
       <button class="tab" data-v="artists">Artists</button>
       <button class="tab" data-v="albums">Albums</button>
       <button class="tab" data-v="songs">Songs</button>
+      <button class="tab" data-v="radio">Radio</button>
     </div><button class="btn ghost">Shuffle everything</button></div>`);
   bar.querySelectorAll(".tab").forEach(b => {
     b.classList.toggle("on", b.dataset.v === sectionView);
     b.onclick = () => showSection(key, b.dataset.v);
   });
-  bar.querySelector(".btn").onclick = () => post(`/api/shuffle-library/${key}`);
+  const shuffleBtn = bar.querySelector(".btn");
+  if (sectionView === "radio") shuffleBtn.remove();
+  else shuffleBtn.onclick = () => post(`/api/shuffle-library/${key}`);
 
   const box = document.createElement("div");
   box.appendChild(bar); box.appendChild(body);
@@ -1987,6 +2556,65 @@ async function sectionAlbums(key) {
     g.appendChild(card);
   });
   return g;
+}
+
+// Internet radio, from radio-browser.info. Station artwork is deliberately not
+// shown: those are third-party URLs, and the UI loads no external assets.
+async function sectionRadio() {
+  const box = document.createElement("div");
+  const bar = el(`<div class="radiobar">
+      <input type="search" placeholder="Search stations" autocomplete="off" spellcheck="false">
+      <span class="hint">most listened to, worldwide</span>
+    </div>`);
+  const list = document.createElement("div");
+  box.appendChild(bar);
+  box.appendChild(list);
+  const input = bar.querySelector("input");
+  const hint = bar.querySelector(".hint");
+
+  const render = (stations) => {
+    list.innerHTML = "";
+    if (!stations.length) {
+      list.appendChild(el(`<div class="empty">No stations found.</div>`));
+      return;
+    }
+    const ul = document.createElement("ul");
+    ul.className = "tracks";
+    stations.forEach(st => {
+      const bits = [st.codec, st.bitrate ? st.bitrate + "k" : ""].filter(Boolean).join(" ");
+      const li = el(`<li class="station"><span class="n">&#9835;</span>
+        <span class="t">${esc(st.name)}<span class="sub2"> &mdash; ${esc(bits)}</span></span>
+        <span class="d">${esc(st.countrycode || "")}</span></li>`);
+      li.onclick = () => post("/api/radio/play?uuid=" + encodeURIComponent(st.stationuuid)
+        + "&name=" + encodeURIComponent(st.name)
+        + "&favicon=" + encodeURIComponent(st.favicon || "")
+        + "&url=" + encodeURIComponent(st.url_resolved || ""));
+      ul.appendChild(li);
+    });
+    list.appendChild(ul);
+  };
+
+  const run = async (q) => {
+    list.innerHTML = "";
+    list.appendChild(el(`<div class="busy">Loading&#8230;</div>`));
+    hint.textContent = q ? `results for "${q}"` : "most listened to, worldwide";
+    try {
+      const url = q ? "/api/radio/search?q=" + encodeURIComponent(q) : "/api/radio/top";
+      render(await (await fetch(url)).json());
+    } catch (e) {
+      list.innerHTML = "";
+      toast(String(e));
+    }
+  };
+
+  let timer;
+  input.oninput = () => {
+    clearTimeout(timer);
+    const q = input.value.trim();
+    timer = setTimeout(() => run(q.length >= 2 ? q : ""), 300);
+  };
+  await run("");
+  return box;
 }
 
 async function sectionSongs(key) {
@@ -2183,6 +2811,21 @@ function npvGo(label, load) {
 function renderNowPlaying() {
   if (!npvOpen) return;
   const box = $("npv");
+  // A station fills this view too, with what little a stream tells us.
+  if (last && last.radio) {
+    const r = last.radio;
+    const sig = "radio|" + r.name + "|" + (r.title || "");
+    if (sig === npvSig) return;
+    npvSig = sig;
+    box.innerHTML = "";
+    box.appendChild(el(`<div class="cover ph">&#9835;</div>`));
+    box.appendChild(el(`<div class="info">
+      <div class="sub">Internet radio</div>
+      <h1>${esc(r.title || r.name)}</h1>
+      <div class="meta">${r.title ? "on " + esc(r.name) : ""}</div>
+    </div>`));
+    return;
+  }
   const t = last && last.current_index !== null ? last.queue[last.current_index] : null;
   // Re-render only when the track changes; paint() runs four times a second.
   const sig = t ? `${t.rating_key}|${t.play_queue_item_id}` : "";
@@ -2369,9 +3012,12 @@ function paint() {
   const idx = last.current_index;
   const playing = idx !== null && last.queue.length;
   const t = playing ? last.queue[idx] : null;
-  $("np-title").textContent = t ? t.title : "Nothing playing";
-  $("np-artist").textContent = t ? (t.artist || "") : "";
-  const art = t ? thumb(t.thumb, 120) : "";
+  // Radio is its own mode: it has no queue entry, and `state` stays stopped so
+  // that Plex controllers leave us alone (decision 2).
+  const r = last.radio;
+  $("np-title").textContent = r ? (r.title || r.name) : (t ? t.title : "Nothing playing");
+  $("np-artist").textContent = r ? (r.title ? r.name : "Internet radio") : (t ? (t.artist || "") : "");
+  const art = r ? "" : (t ? thumb(t.thumb, 120) : "");
   const cover = $("np-cover");
   if (art) {
     if ($("np-art").getAttribute("src") !== art) $("np-art").src = art;
@@ -2380,11 +3026,12 @@ function paint() {
     $("np-art").removeAttribute("src");
     cover.classList.remove("has-art");
   }
-  $("ic-play").style.display = last.state === "playing" ? "none" : "";
-  $("ic-pause").style.display = last.state === "playing" ? "" : "none";
-  let pos = last.position_ms || 0;
-  if (last.state === "playing") pos += Date.now() - lastAt;
-  const dur = t ? t.duration_ms : 0;
+  const sounding = r ? !r.paused : last.state === "playing";
+  $("ic-play").style.display = sounding ? "none" : "";
+  $("ic-pause").style.display = sounding ? "" : "none";
+  let pos = r ? 0 : (last.position_ms || 0);
+  if (!r && last.state === "playing") pos += Date.now() - lastAt;
+  const dur = r ? 0 : (t ? t.duration_ms : 0);
   if (dur) pos = Math.min(pos, dur);
   $("np-pos").textContent = fmt(pos);
   $("np-dur").textContent = fmt(dur);
@@ -3536,6 +4183,82 @@ fn truthy(v: &serde_json::Value) -> bool {
     }
 }
 
+// GET /api/radio/search?q= - stations matching a name, most listened first.
+async fn radio_search_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<Params>,
+) -> axum::response::Response {
+    let q = params.get("q").map(|s| s.trim()).unwrap_or("");
+    if q.is_empty() {
+        return Json(Vec::<Station>::new()).into_response();
+    }
+    let path = format!(
+        "/json/stations/search?name={}&limit=60&hidebroken=true&order=clickcount&reverse=true",
+        urlencoding::encode(q)
+    );
+    match radio_get::<Vec<Station>>(&state.client, &path).await {
+        Ok(v) => Json(v.into_iter().filter(playable).collect::<Vec<_>>()).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+// GET /api/radio/top - what the rest of radio-browser is listening to.
+async fn radio_top_handler(State(state): State<AppState>) -> axum::response::Response {
+    match radio_get::<Vec<Station>>(&state.client, "/json/stations/topclick/80?hidebroken=true").await
+    {
+        Ok(v) => Json(v.into_iter().filter(playable).collect::<Vec<_>>()).into_response(),
+        Err(e) => err_response(e),
+    }
+}
+
+#[derive(Deserialize)]
+struct RadioClick {
+    #[serde(default)]
+    url: String,
+}
+
+// POST /api/radio/play?uuid=&name=&favicon=
+//
+// /json/url/{uuid} both registers the listen the API asks clients to report
+// and hands back the stream URL, so one call does both jobs.
+async fn radio_play_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<Params>,
+) -> axum::response::Response {
+    let Some(uuid) = params.get("uuid") else {
+        return (StatusCode::BAD_REQUEST, "missing uuid").into_response();
+    };
+    let click: RadioClick =
+        match radio_get(&state.client, &format!("/json/url/{}", urlencoding::encode(uuid))).await {
+            Ok(v) => v,
+            Err(e) => return err_response(e),
+        };
+    // Fall back to the URL the browser already had if the click response has
+    // none, so a reporting hiccup does not stop playback.
+    let url = if click.url.is_empty() {
+        params.get("url").cloned().unwrap_or_default()
+    } else {
+        click.url
+    };
+    if url.is_empty() {
+        return (StatusCode::BAD_GATEWAY, "no stream url for that station").into_response();
+    }
+
+    let stream = Arc::new(RadioStream::default());
+    tokio::spawn(pump_radio(
+        state.client.clone(),
+        url,
+        stream.clone(),
+        state.status.clone(),
+    ));
+    let _ = state.player_tx.send(PlayerCmd::PlayRadio {
+        name: params.get("name").cloned().unwrap_or_default(),
+        favicon: params.get("favicon").cloned().unwrap_or_default(),
+        stream,
+    });
+    StatusCode::OK.into_response()
+}
+
 // POST /api/repeat?v=0|1|2 — off, this track, the queue.
 async fn repeat_handler(
     State(state): State<AppState>,
@@ -4128,6 +4851,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/sections/:key/albums", get(section_albums_handler))
         .route("/api/sections/:key/tracks", get(section_tracks_handler))
         .route("/api/shuffle-library/:key", post(shuffle_library_handler))
+        .route("/api/radio/search", get(radio_search_handler))
+        .route("/api/radio/top", get(radio_top_handler))
+        .route("/api/radio/play", post(radio_play_handler))
         .route("/api/rate", post(rate_handler))
         .route("/api/lyrics/:rating_key", get(lyrics_handler))
         .route("/api/search", get(search_handler))
