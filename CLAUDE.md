@@ -13,8 +13,8 @@ apps. Targets Raspberry Pi (32- and 64-bit), Linux x86-64, Windows
 Everything currently works: claim-code auth, library browsing (by artist,
 album or song title), search, queue playback with prefetch, transport
 controls, queue editing, shuffle and repeat, playback reporting to the
-server, transcode fallback for codecs Symphonia can't decode, and two-way
-sync with the phone app.
+server, transcode fallback for codecs Symphonia can't decode, two-way
+sync with the phone app, and internet radio from radio-browser.info.
 
 ## Layout
 
@@ -126,6 +126,28 @@ Each of these cost real debugging. They look arbitrary; they aren't.
     makes it stop the player. Only fall back to `local_queue_info()` when
     there is no queue yet.
 
+15. **Internet radio is a separate mode, not a queue entry.** A station
+    lives in `PlayerStatus::radio`, deliberately apart from `state` and the
+    queue, so `build_timeline_xml` keeps reporting `stopped` and carries no
+    `playQueueID`. Making radio look like playback to Plex would hand
+    controllers a timeline that claims to be playing with no queue behind
+    it — which per decision 2 is exactly what makes them stop the player.
+    There is no Plex play queue for a station and no way to build one.
+
+16. **The radio reader is forward-only and its buffer is bounded.**
+    `rodio::Decoder::new` requires `Read + Seek`, which a live stream cannot
+    honour; measured against a real capture, Symphonia attempts *zero* seeks
+    on MP3 and AAC, so `RadioReader` answers `Current(0)`/`Start(pos)` and
+    returns `Unsupported` for everything else. The buffer is capped at
+    512 KB and **drops its oldest audio** when the player falls behind: a
+    stream never ends, so anything that blocks the downloader or grows
+    without limit eventually takes the process with it. Pause discards the
+    device buffer and lets the stream run on, so resuming rejoins near live
+    rather than replaying a backlog. Decision 4's rewind is deliberately
+    *not* applied here: a stream has no earlier position to go back to. A
+    stall deadline ends a dead stream instead of wedging the transport
+    controls.
+
 ## Conventions
 
 - Comments explain *why*, not what. The non-obvious constraints above are
@@ -137,7 +159,13 @@ Each of these cost real debugging. They look arbitrary; they aren't.
   "error decoding response body" alone doesn't say which of two very
   different causes it was.
 - The web UI is deliberately dependency-free: no framework, no build step,
-  no external assets. Keep it that way.
+  no external assets. Keep it that way. This is also why radio stations show
+  a placeholder rather than their `favicon`: those are third-party URLs, and
+  loading them would tell every station's host who is listening and when.
+- `err_response` is what the web UI shows the user, so it formats with
+  `{e:#}` too. Without the chain, a refused connection arrives as "error
+  sending request for url (...)" — which reads as a bug in our request
+  rather than a server that moved.
 - The player thread owns all playback state and is driven by `PlayerCmd`
   over a channel; web handlers never touch it directly. Status flows back
   through `SharedStatus`.
@@ -181,6 +209,12 @@ much. Manual checks that catch most regressions:
   report "Can't start playback" (regression test for decision 13). Then add
   a track from the phone and confirm it joins the queue instead of
   replacing it.
+
+- Tune in a station from the Radio tab: the transport bar should show the
+  station, then switch to the track name once an ICY title arrives. Check
+  that a Plex controller still sees the player as idle while it plays
+  (regression test for decision 15), and that pausing for a minute and
+  resuming comes back near live rather than a minute behind.
 
 When the phone misbehaves and nothing appears on stderr, run the daemon with
 `RUSTAMP_DEBUG_COMPANION=1`. It logs every companion request and its
@@ -258,3 +292,15 @@ Not planned: video, photos, Tidal, speaker groups.
   "fix" it by deduplicating on title, which would hide real tracks.
 - Transcode sessions do not close themselves. If transcoding starts
   failing with 400, check `/transcode/sessions` for one left open.
+- An empty web UI with artwork missing everywhere, while the phone plays
+  fine, means `server_url` in the config no longer reaches the server —
+  usually because its DHCP lease moved it. Phone-started playback survives
+  that, because it streams from the address the *controller* supplies
+  (`state.queue_source`), so the symptom looks like a broken front end. The
+  startup probe says which it is, and a GDM broadcast on UDP 32414 answers
+  with the server's current address.
+- Not every station can play. Symphonia's AAC is LC-only, so AAC+ (HE-AAC)
+  stations fail at decode, and HLS stations are segment playlists rather
+  than streams — `playable()` filters those out of the listings. Of
+  radio-browser's top 200, 133 are MP3 and 34 plain AAC. There is no
+  transcode fallback here: PMS will not transcode an arbitrary URL.
