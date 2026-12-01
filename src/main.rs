@@ -4527,9 +4527,20 @@ struct RadioClick {
 // they could not do from their own machine. It is still bounded: http(s)
 // only, one short timeout, images only, and a hard ceiling on the body so a
 // hostile or broken host cannot stream into memory forever.
-// 1 MB: the largest logo in radio-browser's top 40 is 908 KB, and anything
-// past that is not a favicon.
-const ICON_MAX: usize = 1024 * 1024;
+// The ceiling is only here to stop a hostile or broken host streaming into
+// memory forever, so it should sit past every real logo rather than near
+// them. Measured over the 838 fetchable favicons in radio-browser's top
+// 1500: median 13 KB, p90 103 KB, p99 1.0 MB, largest 4.6 MB. An earlier
+// 1 MB ceiling was set from a 40-station sample and silently rejected 8 of
+// those 838 - a station whose artwork is a 1536x1024 screenshot is odd, but
+// it is not an attack.
+const ICON_MAX: usize = 8 * 1024 * 1024;
+
+// Cached only up to here, which covers 97% of them. The few multi-megabyte
+// ones are still served, just not kept: one of them would evict hundreds of
+// ordinary icons from the budget. Browsers hold them anyway, since every
+// reply carries a day of Cache-Control.
+const ICON_CACHE_MAX: usize = 512 * 1024;
 
 async fn radio_icon_handler(
     State(state): State<AppState>,
@@ -4556,7 +4567,12 @@ async fn radio_icon_handler(
         .client
         .get(url)
         .header("User-Agent", format!("{PRODUCT_NAME}/{VERSION}"))
-        .timeout(Duration::from_secs(6));
+        // reqwest's timeout covers the whole request, so it has to agree with
+        // ICON_MAX or it becomes the real ceiling: 6 seconds silently demanded
+        // 1.4 MB/s. The largest logo measured took 8.5s at 527 KB/s from a
+        // fast connection, and the Pi will do worse. Nothing waits on this -
+        // icons load lazily and a failure draws the placeholder.
+        .timeout(Duration::from_secs(20));
     let Ok(mut resp) = req.send().await else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -4593,11 +4609,13 @@ async fn radio_icon_handler(
         }
     }
 
-    state
-        .icon_cache
-        .lock()
-        .unwrap()
-        .put(url.clone(), ct.clone(), bytes.clone());
+    if bytes.len() <= ICON_CACHE_MAX {
+        state
+            .icon_cache
+            .lock()
+            .unwrap()
+            .put(url.clone(), ct.clone(), bytes.clone());
+    }
     (
         [
             ("Content-Type", ct),
