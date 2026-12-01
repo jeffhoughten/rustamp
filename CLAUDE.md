@@ -304,8 +304,16 @@ Not planned: video, photos, Tidal, speaker groups.
 - Roughly one station favicon in six is a dead link, a 403, or an HTML error
   page served with an image URL (6 of 36 in radio-browser's top 40). That is
   normal, not a bug in the proxy: the UI falls back to a placeholder tile.
-- Not every station can play. Symphonia's AAC is LC-only, so AAC+ (HE-AAC)
-  stations fail at decode, and HLS stations are segment playlists rather
-  than streams — `playable()` filters those out of the listings. Of
-  radio-browser's top 200, 133 are MP3 and 34 plain AAC. There is no
-  transcode fallback here: PMS will not transcode an arbitrary URL.
+- Nearly every station plays, but not all. Of radio-browser's top 300, 39
+  are HLS and `playable()` filters them out (which removes every station
+  whose codec is UNKNOWN, as it happens), leaving 261 selectable: 204 MP3,
+  34 AAC, 21 AAC+ and 2 Ogg Opus. Symphonia cannot read Opus, so those two
+  are the only ones that fail, with "Unrecognized format" on stderr and the
+  player returning to idle. There is no transcode fallback here: PMS will
+  not transcode an arbitrary URL.
+- **AAC+ does play**, which Symphonia's codec list does not suggest: its
+  AAC is LC-only, but HE-AAC is an AAC-LC core plus SBR, so ignoring SBR
+  still yields audio — at half the advertised sample rate (22050 Hz,
+  verified by decoding captures from three stations), and HE-AAC v2's
+  parametric stereo comes out mono. Such a station sounds dull, not
+  broken, so do not read a muffled station as a decoder failure.
