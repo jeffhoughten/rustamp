@@ -2461,15 +2461,18 @@ function pumpArt() {
     const done = () => { artActive--; pumpArt(); };
     img.onload = done;
     // A thumb the server no longer has would otherwise stay a broken icon.
-    img.onerror = () => {
-      const ph = document.createElement("div");
-      ph.className = `${img.className} ph`;
-      ph.innerHTML = "&#9835;";
-      img.replaceWith(ph);
-      done();
-    };
+    img.onerror = () => { artFailed(img); done(); };
     img.src = img.dataset.src;
   }
+}
+// Swaps a thumb the server could not give us for the same placeholder tile
+// an item with no artwork at all gets. Eager images need this as much as lazy
+// ones: a hero whose thumb 404s drew the browser's broken-image icon.
+function artFailed(img) {
+  const ph = document.createElement("div");
+  ph.className = `${img.className} ph`;
+  ph.innerHTML = "&#9835;";
+  img.replaceWith(ph);
 }
 function lazyArt(root) {
   root.querySelectorAll("img[data-src]").forEach(img => artObserver.observe(img));
@@ -2480,7 +2483,9 @@ function art(path, size, cls, lazy) {
   const c = cls || "";
   if (!path) return `<div class="${c} ph">&#9835;</div>`;
   const src = thumb(path, size);
-  return lazy ? `<img class="${c}" data-src="${src}">` : `<img class="${c}" src="${src}">`;
+  return lazy
+    ? `<img class="${c}" data-src="${src}">`
+    : `<img class="${c}" src="${src}" alt="" onerror="artFailed(this)">`;
 }
 // A track's own artist when it has one; grandparentTitle is the *album*
 // artist, which on a compilation reads "Various Artists".
