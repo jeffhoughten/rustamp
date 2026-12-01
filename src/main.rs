@@ -2136,6 +2136,10 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>RustAmp</title>
+<!-- Inline so the UI still loads nothing from anywhere: an SVG data URI,
+     with every # written %23 (a bare # would cut the URI short, and would
+     also end the Rust raw string this page lives in). -->
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%2064%2064'%3E%3Crect%20width='64'%20height='64'%20rx='14'%20fill='%23161618'/%3E%3Ctext%20x='32'%20y='46'%20font-family='Segoe%20UI,system-ui,Helvetica,Arial,sans-serif'%20font-size='40'%20font-weight='800'%20text-anchor='middle'%20letter-spacing='-2'%3E%3Ctspan%20fill='%23f2f2f2'%3ER%3C/tspan%3E%3Ctspan%20fill='%23ff8c42'%3EA%3C/tspan%3E%3C/text%3E%3C/svg%3E">
 <style>
   :root {
     --bg: #0b0b0d;

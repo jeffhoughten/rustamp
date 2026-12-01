@@ -163,9 +163,12 @@ Each of these cost real debugging. They look arbitrary; they aren't.
   "error decoding response body" alone doesn't say which of two very
   different causes it was.
 - The web UI is deliberately dependency-free: no framework, no build step,
-  no external assets. Keep it that way. Station artwork obeys this too: it is
-  proxied through `/api/radio/icon` rather than loaded from the broadcaster,
-  so the page stays on one origin and only the daemon talks to those hosts.
+  no external assets, down to the favicon, which is an inline SVG data URI
+  rather than a file or a route (write its colours `%23rrggbb`: a bare `#`
+  truncates the URI, and would also close the Rust raw string the page
+  lives in). Station artwork obeys this too: it is proxied through
+  `/api/radio/icon` rather than loaded from the broadcaster, so the page
+  stays on one origin and only the daemon talks to those hosts.
   Pointing an `<img>` straight at a `favicon` URL would tell every station in
   the list who is looking and when.
 - `err_response` is what the web UI shows the user, so it formats with
