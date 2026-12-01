@@ -2132,9 +2132,12 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     background: linear-gradient(180deg, #121214, var(--bg));
     position: sticky; top: 0; z-index: 5;
   }
-  .wordmark { font-weight: 800; letter-spacing: .5px; font-size: 18px; }
+  .wordmark { font-weight: 800; letter-spacing: .5px; font-size: 18px;
+              cursor: pointer; user-select: none; }
+  .wordmark:hover span { color: var(--accent-2); }
   .wordmark span { color: var(--accent); }
-  #crumbs { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 14px; flex-wrap: wrap; }
+  #crumbs { display: flex; gap: 6px; align-items: center; color: var(--muted); font-size: 14px;
+            flex-wrap: wrap; white-space: nowrap; }
   #crumbs a { color: var(--muted); cursor: pointer; text-decoration: none; }
   #crumbs a:hover { color: var(--text); }
   #crumbs .sep { opacity: .5; }
@@ -2355,6 +2358,12 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   #toast.show { opacity: 1; transform: translateX(-50%); }
 
   @media (max-width: 720px) {
+    /* A three-level trail wrapped onto three lines and left the header 116px
+       tall on a phone. One line that scrolls instead, pinned to the end so
+       the page you are on is what shows. */
+    #crumbs { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+    #crumbs > * { flex: none; }
+    #crumbs::-webkit-scrollbar { display: none; }
     #np { grid-template-columns: 1fr; }
     #qd { bottom: 150px; }
     #np .center { min-width: 0; }
@@ -2365,7 +2374,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 </head>
 <body>
 <header>
-  <div class="wordmark">Rust<span>Amp</span></div>
+  <div class="wordmark" id="home" title="Back to the library">Rust<span>Amp</span></div>
   <nav id="crumbs"></nav>
   <input id="q" type="search" placeholder="Search" autocomplete="off" spellcheck="false"
          oninput="onSearchInput(this.value)"
@@ -2529,12 +2538,18 @@ function renderCrumbs() {
   const c = $("crumbs"); c.innerHTML = "";
   path.forEach((p, i) => {
     if (i) { const s = document.createElement("span"); s.className = "sep"; s.textContent = "›"; c.appendChild(s); }
-    const a = document.createElement("a");
+    // The page you are already on is a span, not an anchor: as a link it
+    // invited a click that reloaded the same view.
+    const here = i === path.length - 1;
+    const a = document.createElement(here ? "span" : "a");
     a.textContent = p.label;
-    if (i === path.length - 1) a.className = "here";
-    a.onclick = () => { path = path.slice(0, i + 1); renderCrumbs(); navId++; p.load(); };
+    if (here) a.className = "here";
+    else a.onclick = () => { path = path.slice(0, i + 1); renderCrumbs(); navId++; p.load(); };
     c.appendChild(a);
   });
+  // No-op where the trail fits; keeps the current page in view where it does
+  // not (see the narrow-screen rule above).
+  c.scrollLeft = c.scrollWidth;
 }
 let navId = 0;
 function go(label, load) { path.push({ label, load }); renderCrumbs(); navId++; return load(); }
@@ -2554,22 +2569,37 @@ async function showSections() {
   catch (e) { return toast(`Could not read the library — ${e.message || e}`); }
   finally { setBusy(false); }
   if (stale(my)) return;
-  if (items.length === 1) return go(items[0].title, () => showSection(items[0].key));
+  sectionCount = items.length;
+  // With a single music library the old trail opened on "Library > Music",
+  // two crumbs that never led anywhere else. Go straight in.
+  if (items.length === 1) {
+    sectionTitle = items[0].title;
+    return showSection(items[0].key);
+  }
+  path = [{ label: "Libraries", load: showSections }];
+  renderCrumbs();
   const g = document.createElement("div"); g.className = "grid";
   items.forEach(s => {
     const card = el(`<div class="card"><div class="art" style="display:grid;place-items:center;font-size:40px">♫</div><div class="t">${esc(s.title)}</div><div class="s">Music library</div></div>`);
-    card.onclick = () => go(s.title, () => showSection(s.key));
+    card.onclick = () => { sectionTitle = s.title; showSection(s.key); };
     g.appendChild(card);
   });
   swap(g);
 }
 
-// Which of the three ways into the library is showing. Kept outside the
-// function so the breadcrumb returns you to the view you were in.
+// Which way into the library is showing. Kept outside the function so the
+// breadcrumb returns you to the view you were in.
 let sectionView = "artists";
+// The trail names the view rather than the library: switching tabs is what
+// moves you, and a crumb reading "Music" for all four of them described
+// nothing. Radio is a place of its own and not part of the Plex library, so
+// it never sits under a library crumb.
+const VIEW_LABELS = { artists: "Artists", albums: "Albums", songs: "Songs", radio: "Radio" };
+let sectionKey = null, sectionTitle = "", sectionCount = 1;
 
 async function showSection(key, view) {
   if (view) sectionView = view;
+  sectionKey = key;
   const my = ++navId;
   const load = { artists: sectionArtists, albums: sectionAlbums, songs: sectionSongs,
                  radio: sectionRadio }[sectionView];
@@ -2596,6 +2626,15 @@ async function showSection(key, view) {
   const shuffleBtn = bar.querySelector(".btn");
   if (sectionView === "radio") shuffleBtn.remove();
   else shuffleBtn.onclick = () => post(`/api/shuffle-library/${key}`);
+
+  // Rebuilt rather than pushed: a tab switch replaces the view crumb instead
+  // of stacking another one. Set after the load, so a slow switch leaves the
+  // old view *and* its trail in place rather than labelling the wrong page.
+  const base = sectionCount > 1 && sectionView !== "radio"
+    ? [{ label: "Libraries", load: showSections }]
+    : [];
+  path = base.concat([{ label: VIEW_LABELS[sectionView], load: () => showSection(key, sectionView) }]);
+  renderCrumbs();
 
   const box = document.createElement("div");
   box.appendChild(bar); box.appendChild(body);
@@ -2787,7 +2826,10 @@ function onSearchInput(v) {
     // One character matches most of a library; wait for a second one.
     if (q.length < 2) {
       // Only pull the view back to the library if search is what put us here.
-      if (searching) { searching = false; path = []; go("Library", showSections); }
+      if (searching) {
+        searching = false;
+        if (sectionKey) showSection(sectionKey, sectionView); else showSections();
+      }
       return;
     }
     searching = true;
@@ -2795,11 +2837,17 @@ function onSearchInput(v) {
   }, 250);
 }
 
+// Leaving search means going back where you were, with the box emptied.
+function leaveSearch() {
+  $("q").value = ""; lastQuery = ""; searching = false;
+  return sectionKey ? showSection(sectionKey, sectionView) : showSections();
+}
+
 async function showSearch(q) {
   // Replace the crumb stack rather than pushing, so typing doesn't leave a
   // trail of one crumb per keystroke. Picking a result still pushes onto it.
   path = [
-    { label: "Library", load: () => { $("q").value = ""; lastQuery = ""; searching = false; return showSections(); } },
+    { label: VIEW_LABELS[sectionView] || "Library", load: leaveSearch },
     { label: `Search "${q}"`, load: () => showSearch(q) },
   ];
   renderCrumbs();
@@ -3129,7 +3177,8 @@ async function poll() {
   } catch (e) {}
 }
 
-go("Library", showSections);
+$("home").onclick = () => { if (npvOpen) toggleNowPlaying(); leaveSearch(); };
+showSections();
 poll(); setInterval(poll, 1000); setInterval(paint, 250);
 </script>
 </body>
