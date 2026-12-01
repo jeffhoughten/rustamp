@@ -159,9 +159,11 @@ Each of these cost real debugging. They look arbitrary; they aren't.
   "error decoding response body" alone doesn't say which of two very
   different causes it was.
 - The web UI is deliberately dependency-free: no framework, no build step,
-  no external assets. Keep it that way. This is also why radio stations show
-  a placeholder rather than their `favicon`: those are third-party URLs, and
-  loading them would tell every station's host who is listening and when.
+  no external assets. Keep it that way. Station artwork obeys this too: it is
+  proxied through `/api/radio/icon` rather than loaded from the broadcaster,
+  so the page stays on one origin and only the daemon talks to those hosts.
+  Pointing an `<img>` straight at a `favicon` URL would tell every station in
+  the list who is looking and when.
 - `err_response` is what the web UI shows the user, so it formats with
   `{e:#}` too. Without the chain, a refused connection arrives as "error
   sending request for url (...)" — which reads as a bug in our request
@@ -299,6 +301,9 @@ Not planned: video, photos, Tidal, speaker groups.
   (`state.queue_source`), so the symptom looks like a broken front end. The
   startup probe says which it is, and a GDM broadcast on UDP 32414 answers
   with the server's current address.
+- Roughly one station favicon in six is a dead link, a 403, or an HTML error
+  page served with an image URL (6 of 36 in radio-browser's top 40). That is
+  normal, not a bug in the proxy: the UI falls back to a placeholder tile.
 - Not every station can play. Symphonia's AAC is LC-only, so AAC+ (HE-AAC)
   stations fail at decode, and HLS stations are segment playlists rather
   than streams — `playable()` filters those out of the listings. Of

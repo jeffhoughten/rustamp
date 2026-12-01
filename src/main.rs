@@ -2201,6 +2201,10 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   }
   #npv .cover img { display: block; object-fit: cover; box-shadow: none; }
   #npv .cover.ph { display: grid; place-items: center; font-size: 110px; color: #4a4a52; }
+  /* A station favicon is often 32 or 64 pixels square. Blown up to the full
+     cover it is a blurry mess, so show it at its own size, centred. */
+  #npv .cover.station { display: grid; place-items: center; }
+  #npv .cover.station img { width: auto; height: auto; max-width: 100%; max-height: 100%; }
   #npv .info { min-width: 0; flex: 1; }
   #npv .sub { color: var(--muted); font-size: 13px; letter-spacing: .12em; text-transform: uppercase; }
   #npv h1 { margin: 10px 0 14px; font-size: 40px; line-height: 1.1; }
@@ -2260,6 +2264,8 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   .radiobar input::placeholder { color: var(--muted); }
   .radiobar .hint { color: var(--muted); font-size: 13px; }
   .tracks li.station .d { font-size: 12px; }
+  .sicon { width: 36px; height: 36px; border-radius: 6px; object-fit: cover; }
+  .sicon.ph { font-size: 18px; }
 
   /* Search */
   #q {
@@ -2443,6 +2449,9 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
 <script>
 const $ = id => document.getElementById(id);
+// Station artwork goes through us, never straight to the station's host:
+// see /api/radio/icon.
+const stationIcon = (url) => url ? `/api/radio/icon?url=${encodeURIComponent(url)}` : "";
 const thumb = (path, size) => path ? `/api/thumb?path=${encodeURIComponent(path)}&size=${size||300}` : "";
 
 // Throttled artwork loader: browsers allow ~6 connections per host, and a
@@ -2697,7 +2706,13 @@ async function sectionRadio() {
     ul.className = "tracks";
     stations.forEach(st => {
       const bits = [st.codec, st.bitrate ? st.bitrate + "k" : ""].filter(Boolean).join(" ");
-      const li = el(`<li class="station"><span class="n">&#9835;</span>
+      const icon = stationIcon(st.favicon);
+      // Lazy, like the grids: a search can list 60 stations on 60 different
+      // hosts, and most of them never come into view.
+      const tile = icon
+        ? `<img class="sicon" data-src="${esc(icon)}" alt="">`
+        : `<div class="sicon ph">&#9835;</div>`;
+      const li = el(`<li class="station">${tile}
         <span class="t">${esc(st.name)}<span class="sub2"> &mdash; ${esc(bits)}</span></span>
         <span class="d">${esc(st.countrycode || "")}</span></li>`);
       li.onclick = () => post("/api/radio/play?uuid=" + encodeURIComponent(st.stationuuid)
@@ -2707,6 +2722,9 @@ async function sectionRadio() {
       ul.appendChild(li);
     });
     list.appendChild(ul);
+    // swap() only observes what is on screen when it runs; a later search
+    // renders into a list that is already there.
+    lazyArt(list);
   };
 
   const run = async (q) => {
@@ -2942,7 +2960,15 @@ function renderNowPlaying() {
     if (sig === npvSig) return;
     npvSig = sig;
     box.innerHTML = "";
-    box.appendChild(el(`<div class="cover ph">&#9835;</div>`));
+    const icon = stationIcon(r.favicon);
+    // Same shape as the track cover below: on failure the cover itself
+    // becomes the placeholder, rather than swapping in a differently sized
+    // element. Plenty of the favicons radio-browser lists are dead links.
+    const cover = el(`<div class="cover station">${icon ? `<img src="${esc(icon)}" alt="">` : "&#9835;"}</div>`);
+    if (!icon) cover.classList.add("ph");
+    const cimg = cover.querySelector("img");
+    if (cimg) cimg.onerror = () => { cover.classList.add("ph"); cover.innerHTML = "&#9835;"; };
+    box.appendChild(cover);
     box.appendChild(el(`<div class="info">
       <div class="sub">Internet radio</div>
       <h1>${esc(r.title || r.name)}</h1>
@@ -3109,7 +3135,7 @@ function renderQueue() {
 }
 
 // ---- now playing ----
-let last = null, lastAt = 0, dragging = false;
+let last = null, lastAt = 0, dragging = false, npArtFailed = "";
 function seekClick(e) {
   if (!last || last.current_index === null) return;
   const r = $("np-bar").getBoundingClientRect();
@@ -3141,9 +3167,12 @@ function paint() {
   const r = last.radio;
   $("np-title").textContent = r ? (r.title || r.name) : (t ? t.title : "Nothing playing");
   $("np-artist").textContent = r ? (r.title ? r.name : "Internet radio") : (t ? (t.artist || "") : "");
-  const art = r ? "" : (t ? thumb(t.thumb, 120) : "");
+  const art = r ? stationIcon(r.favicon) : (t ? thumb(t.thumb, 120) : "");
   const cover = $("np-cover");
-  if (art) {
+  // Remembering the URL that failed matters: paint() runs four times a
+  // second, and clearing a broken src without it would re-request the same
+  // dead image forever.
+  if (art && art !== npArtFailed) {
     if ($("np-art").getAttribute("src") !== art) $("np-art").src = art;
     cover.classList.add("has-art");
   } else {
@@ -3182,6 +3211,14 @@ async function poll() {
   } catch (e) {}
 }
 
+// The footer artwork is a fixed element, so it gets its fallback once rather
+// than through art(): a station logo that 404s, or a thumb PMS no longer has,
+// would otherwise leave an empty frame where the placeholder should be.
+$("np-art").onerror = () => {
+  npArtFailed = $("np-art").getAttribute("src") || "";
+  $("np-art").removeAttribute("src");
+  $("np-cover").classList.remove("has-art");
+};
 $("home").onclick = () => { if (npvOpen) toggleNowPlaying(); leaveSearch(); };
 showSections();
 poll(); setInterval(poll, 1000); setInterval(paint, 250);
@@ -3202,6 +3239,10 @@ struct AppState {
     status: SharedStatus,
     queue_serial: Arc<std::sync::atomic::AtomicU64>,
     thumb_cache: Arc<Mutex<ThumbCache>>,
+    // Station artwork, kept apart from Plex artwork so one cannot evict the
+    // other: a long radio session would otherwise push the library's covers
+    // out of a cache the grids depend on.
+    icon_cache: Arc<Mutex<ThumbCache>>,
     listing_cache: Arc<Mutex<ListingCache>>,
     // Server URL and token the *active queue* came from. A queue created by
     // a phone may live on a different address (and use a different token)
@@ -3272,23 +3313,48 @@ async fn cached_listing(state: &AppState, path: &str) -> axum::response::Respons
 
 // Small in-memory cache of transcoded artwork so the browser's grids don't
 // hit PMS's transcoder on every visit. Bounded by entry count; oldest out.
-#[derive(Default)]
 struct ThumbCache {
     map: std::collections::HashMap<String, (String, Vec<u8>)>,
     order: std::collections::VecDeque<String>,
+    bytes: usize,
+    max_bytes: usize,
+}
+impl Default for ThumbCache {
+    fn default() -> Self {
+        Self::with_budget(32 * 1024 * 1024)
+    }
 }
 impl ThumbCache {
     const MAX: usize = 600;
+    fn with_budget(max_bytes: usize) -> Self {
+        Self {
+            map: Default::default(),
+            order: Default::default(),
+            bytes: 0,
+            max_bytes,
+        }
+    }
     fn get(&self, k: &str) -> Option<(String, Vec<u8>)> {
         self.map.get(k).cloned()
     }
     fn put(&mut self, k: String, ct: String, bytes: Vec<u8>) {
-        if self.map.insert(k.clone(), (ct, bytes)).is_none() {
-            self.order.push_back(k);
+        let len = bytes.len();
+        match self.map.insert(k.clone(), (ct, bytes)) {
+            Some((_, old)) => self.bytes -= old.len(),
+            None => self.order.push_back(k),
         }
-        while self.order.len() > Self::MAX {
-            if let Some(old) = self.order.pop_front() {
-                self.map.remove(&old);
+        self.bytes += len;
+        // Counting entries does not bound memory on its own: measured against
+        // radio-browser's top 40, station logos run from 1.5 KB to 900 KB,
+        // where a 300px album thumbnail is always small. Oldest out.
+        while self.order.len() > Self::MAX || self.bytes > self.max_bytes {
+            match self.order.pop_front() {
+                Some(old) => {
+                    if let Some((_, b)) = self.map.remove(&old) {
+                        self.bytes -= b.len();
+                    }
+                }
+                None => break,
             }
         }
     }
@@ -4360,6 +4426,102 @@ struct RadioClick {
     url: String,
 }
 
+// GET /api/radio/icon?url= - a station's artwork, fetched by us rather than
+// by the browser.
+//
+// The UI loads no external assets, and a station's favicon lives on that
+// station's own host: letting the page load it directly would tell every
+// broadcaster in the list who is looking and when. Proxying keeps the browser
+// on one origin and leaves only this daemon talking to them, which it already
+// does to play the stream. It also caches, which those hosts need more than
+// Plex does: they are small, far away and often slow.
+//
+// This is an open image fetcher for anything that can reach the daemon, which
+// has no authentication to begin with, so it grants a LAN neighbour nothing
+// they could not do from their own machine. It is still bounded: http(s)
+// only, one short timeout, images only, and a hard ceiling on the body so a
+// hostile or broken host cannot stream into memory forever.
+// 1 MB: the largest logo in radio-browser's top 40 is 908 KB, and anything
+// past that is not a favicon.
+const ICON_MAX: usize = 1024 * 1024;
+
+async fn radio_icon_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<Params>,
+) -> axum::response::Response {
+    let Some(url) = params.get("url").filter(|u| !u.is_empty()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some((ct, bytes)) = state.icon_cache.lock().unwrap().get(url) {
+        return (
+            [
+                ("Content-Type", ct),
+                ("Cache-Control", "public, max-age=86400".to_string()),
+            ],
+            bytes,
+        )
+            .into_response();
+    }
+
+    let req = state
+        .client
+        .get(url)
+        .header("User-Agent", format!("{PRODUCT_NAME}/{VERSION}"))
+        .timeout(Duration::from_secs(6));
+    let Ok(mut resp) = req.send().await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    // Plenty of the favicons radio-browser lists are dead and answer with an
+    // HTML error page. The browser falls back to a placeholder on a 404.
+    if !resp.status().is_success() || !ct.starts_with("image/") {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if resp.content_length().is_some_and(|n| n > ICON_MAX as u64) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    let mut bytes: Vec<u8> = Vec::new();
+    loop {
+        match resp.chunk().await {
+            Ok(Some(c)) => {
+                if bytes.len() + c.len() > ICON_MAX {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                bytes.extend_from_slice(&c);
+            }
+            Ok(None) => break,
+            Err(_) => return StatusCode::NOT_FOUND.into_response(),
+        }
+    }
+
+    state
+        .icon_cache
+        .lock()
+        .unwrap()
+        .put(url.clone(), ct.clone(), bytes.clone());
+    (
+        [
+            ("Content-Type", ct),
+            ("Cache-Control", "public, max-age=86400".to_string()),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
 // POST /api/radio/play?uuid=&name=&favicon=
 //
 // /json/url/{uuid} both registers the listen the API asks clients to report
@@ -5002,6 +5164,10 @@ async fn main() -> anyhow::Result<()> {
         status,
         queue_serial: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         thumb_cache: Arc::new(Mutex::new(ThumbCache::default())),
+        // Measured: 30 usable icons out of radio-browser's top 40 come to
+        // 2 MB all told, so this holds a great many and still cannot run away
+        // with a Pi's memory.
+        icon_cache: Arc::new(Mutex::new(ThumbCache::with_budget(16 * 1024 * 1024))),
         listing_cache: Arc::new(Mutex::new(ListingCache::default())),
         queue_source: Arc::new(Mutex::new((cfg.server_url.clone(), cfg.token.clone()))),
     };
@@ -5026,6 +5192,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/radio/search", get(radio_search_handler))
         .route("/api/radio/top", get(radio_top_handler))
         .route("/api/radio/play", post(radio_play_handler))
+        .route("/api/radio/icon", get(radio_icon_handler))
         .route("/api/rate", post(rate_handler))
         .route("/api/lyrics/:rating_key", get(lyrics_handler))
         .route("/api/search", get(search_handler))
