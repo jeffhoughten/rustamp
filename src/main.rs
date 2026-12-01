@@ -1270,6 +1270,13 @@ struct PlayerStatus {
     // claiming to play with no playQueueID is what makes controllers stop the
     // player (decision 2). So Plex sees us idle and this drives the web UI.
     radio: Option<RadioNow>,
+    // A one-off message for the web UI to show. The player thread finds some
+    // failures that no HTTP handler can report, because the request that
+    // started the work has long since returned 200 - a station that will not
+    // decode is the main one. notice_id is what lets the browser tell a new
+    // message from the same one still sitting in the status.
+    notice: Option<String>,
+    notice_id: u64,
     // Picks the next track at random from the queue instead of taking the
     // one after this. The queue itself keeps its order.
     shuffle: bool,
@@ -1350,7 +1357,20 @@ fn set_repeat(status: &SharedStatus, repeat: u8) {
 
 fn set_radio(status: &SharedStatus, now: Option<RadioNow>) {
     let mut s = status.lock().unwrap();
+    // Tuning in answers whatever the last complaint was, so it should not
+    // outlive the attempt it came from.
+    if now.is_some() {
+        s.notice = None;
+    }
     s.radio = now;
+    s.generation += 1;
+}
+
+fn set_notice(status: &SharedStatus, msg: String) {
+    let mut s = status.lock().unwrap();
+    eprintln!("{msg}");
+    s.notice_id += 1;
+    s.notice = Some(msg);
     s.generation += 1;
 }
 
@@ -1532,7 +1552,12 @@ fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
                 let decoded = match rodio::Decoder::new(reader) {
                     Ok(d) => d,
                     Err(e) => {
-                        eprintln!("radio: cannot decode {name}: {e}");
+                        // Opus and FLV are the ones this happens to; see the
+                        // codec notes in CLAUDE.md.
+                        set_notice(
+                            &status,
+                            format!("Can't play {name}: this stream's format isn't supported ({e})"),
+                        );
                         stream.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                         set_radio(&status, None);
                         continue;
@@ -1542,7 +1567,7 @@ fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
                 let (mut out, out_rate, out_channels) = match audio::open(src_rate, src_channels) {
                     Ok(o) => o,
                     Err(e) => {
-                        eprintln!("could not open audio output: {e}");
+                        set_notice(&status, format!("Can't play {name}: no audio output ({e})"));
                         stream.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                         set_radio(&status, None);
                         continue;
@@ -1632,7 +1657,11 @@ fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
                         }
                     }
                     if n == 0 {
-                        break 'radio; // stream ended, or stalled past its deadline
+                        // Ended on its own, or went quiet past the stall
+                        // deadline. Either way the listener is owed an
+                        // explanation: nothing else would appear.
+                        set_notice(&status, format!("{name} stopped sending audio"));
+                        break 'radio;
                     }
                     if let Err(e) = out.write(&buf[..n]) {
                         eprintln!("audio write error: {e}");
@@ -2264,6 +2293,9 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   .radiobar input::placeholder { color: var(--muted); }
   .radiobar .hint { color: var(--muted); font-size: 13px; }
   .tracks li.station .d { font-size: 12px; }
+  .codec { cursor: help; border-bottom: 1px dotted #45454c; }
+  .codec.warn { color: #d8a657; border-bottom-color: #6b5324; }
+  .codec.bad { color: #cf7b7b; border-bottom-color: #6b3434; }
   .sicon { width: 36px; height: 36px; border-radius: 6px; object-fit: cover; }
   .sicon.ph { font-size: 18px; }
 
@@ -2682,6 +2714,45 @@ async function sectionAlbums(key) {
   return g;
 }
 
+// What this player will actually do with a station's codec, which is not the
+// same as whether the station is any good. Every case here was checked by
+// decoding a real capture with the same Symphonia build the player uses:
+// MP3, AAC, FLAC and Ogg Vorbis play; AAC+ plays only its AAC-LC core, so it
+// arrives at half the sample rate and sometimes in mono; Opus and FLV do not
+// decode at all. radio-browser labels both Vorbis and Opus "OGG", so the only
+// way to tell them apart before playing is the stream URL.
+function codecNote(st) {
+  const c = (st.codec || "").toUpperCase();
+  const looksOpus = /opus/i.test(`${st.url_resolved || ""} ${st.url || ""} ${st.name || ""}`);
+  let cls = "", note;
+  if (c === "MP3" || c === "AAC" || c === "FLAC") {
+    note = `${c} plays as-is.`;
+  } else if (c === "AAC+") {
+    cls = "warn";
+    note = "AAC+ (HE-AAC) plays, but only its AAC-LC core decodes: it arrives "
+         + "at half the sample rate, sounds dull, and some stations come "
+         + "through in mono.";
+  } else if (c === "OGG") {
+    cls = looksOpus ? "bad" : "warn";
+    note = looksOpus
+      ? "Ogg Opus will not play: there is no Opus decoder here."
+      : "Ogg usually means Vorbis or FLAC, which play. If this one turns out "
+        + "to be Opus it will not.";
+  } else if (c === "FLV") {
+    cls = "bad";
+    note = "FLV will not play: it is not an audio stream format this player reads.";
+  } else {
+    cls = "warn";
+    note = `${c || "An unlabelled codec"} has not been tested here; it may not play.`;
+  }
+  // Bitrate is about how it sounds, not whether it works, so it is a separate
+  // sentence and only worth saying when it is low enough to hear.
+  if (st.bitrate && st.bitrate <= 64 && cls !== "bad") {
+    note += ` At ${st.bitrate} kbps, expect audible compression.`;
+  }
+  return [cls, note];
+}
+
 // Internet radio, from radio-browser.info. Station artwork is deliberately not
 // shown: those are third-party URLs, and the UI loads no external assets.
 async function sectionRadio() {
@@ -2706,6 +2777,7 @@ async function sectionRadio() {
     ul.className = "tracks";
     stations.forEach(st => {
       const bits = [st.codec, st.bitrate ? st.bitrate + "k" : ""].filter(Boolean).join(" ");
+      const [cls, note] = codecNote(st);
       const icon = stationIcon(st.favicon);
       // Lazy, like the grids: a search can list 60 stations on 60 different
       // hosts, and most of them never come into view.
@@ -2713,7 +2785,7 @@ async function sectionRadio() {
         ? `<img class="sicon" data-src="${esc(icon)}" alt="">`
         : `<div class="sicon ph">&#9835;</div>`;
       const li = el(`<li class="station">${tile}
-        <span class="t">${esc(st.name)}<span class="sub2"> &mdash; ${esc(bits)}</span></span>
+        <span class="t">${esc(st.name)}<span class="sub2"> &mdash; <span class="codec ${cls}" title="${esc(note)}">${esc(bits)}</span></span></span>
         <span class="d">${esc(st.countrycode || "")}</span></li>`);
       li.onclick = () => post("/api/radio/play?uuid=" + encodeURIComponent(st.stationuuid)
         + "&name=" + encodeURIComponent(st.name)
@@ -3135,7 +3207,7 @@ function renderQueue() {
 }
 
 // ---- now playing ----
-let last = null, lastAt = 0, dragging = false, npArtFailed = "";
+let last = null, lastAt = 0, dragging = false, npArtFailed = "", shownNotice = 0;
 function seekClick(e) {
   if (!last || last.current_index === null) return;
   const r = $("np-bar").getBoundingClientRect();
@@ -3205,7 +3277,17 @@ async function poll() {
     const gen = last ? last.generation : -1;
     const s = await (await fetch(`/api/status?gen=${gen}`)).json();
     if (s.unchanged) { Object.assign(last, { state: s.state, position_ms: s.position_ms, volume: s.volume }); lastAt = Date.now(); return; }
+    const firstStatus = !last;
     last = s; lastAt = Date.now();
+    // Things the player thread discovered on its own: a station that will not
+    // decode, or one that stopped sending. The id distinguishes a new message
+    // from the same one still sitting in the status; whatever is already
+    // there when the page opens is adopted silently, since a complaint from
+    // before you arrived is history rather than news.
+    if (s.notice && s.notice_id !== shownNotice) {
+      shownNotice = s.notice_id;
+      if (!firstStatus) toast(s.notice);
+    }
     if (document.activeElement !== $("np-vol")) $("np-vol").value = s.volume;
     renderQueue();
   } catch (e) {}

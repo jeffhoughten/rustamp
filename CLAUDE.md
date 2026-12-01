@@ -152,6 +152,10 @@ Each of these cost real debugging. They look arbitrary; they aren't.
 
 - Comments explain *why*, not what. The non-obvious constraints above are
   worth a comment at each site; routine code isn't.
+- A failure the player thread finds has no request to answer: whatever
+  started it got its 200 long ago. `set_notice` puts the message in the
+  status for the web UI to show once, keyed by `notice_id`, as well as on
+  stderr. Without it a station that cannot decode simply never starts.
 - Errors that a user can act on go to stderr with enough detail to act on
   (which device, which URL — redact tokens with `redact()`). Avoid
   per-track or per-request logging; it was removed deliberately once things
@@ -304,13 +308,21 @@ Not planned: video, photos, Tidal, speaker groups.
 - Roughly one station favicon in six is a dead link, a 403, or an HTML error
   page served with an image URL (6 of 36 in radio-browser's top 40). That is
   normal, not a bug in the proxy: the UI falls back to a placeholder tile.
-- Nearly every station plays, but not all. Of radio-browser's top 300, 39
-  are HLS and `playable()` filters them out (which removes every station
-  whose codec is UNKNOWN, as it happens), leaving 261 selectable: 204 MP3,
-  34 AAC, 21 AAC+ and 2 Ogg Opus. Symphonia cannot read Opus, so those two
-  are the only ones that fail, with "Unrecognized format" on stderr and the
-  player returning to idle. There is no transcode fallback here: PMS will
-  not transcode an arbitrary URL.
+- Nearly every station plays. Of radio-browser's top 1500, `playable()`
+  filters out 169 HLS entries (which removes every station labelled
+  UNKNOWN, as it happens), leaving 1331: 1002 MP3, 165 AAC+, 152 AAC,
+  9 Ogg, 2 FLV, 1 FLAC. Captures from every one of those classes were run
+  through the player's own decoder: MP3, AAC, FLAC and the Ogg Vorbis and
+  Ogg FLAC streams play; Ogg Opus and FLV do not. Six stations in 1331.
+  There is no transcode fallback here: PMS will not transcode an arbitrary
+  URL, so an unplayable station just reports and stops.
+- `codecNote()` in the front end encodes exactly those findings, as the
+  hover text on a station's codec. It is the one place that claims what
+  will and will not play, so a decoder change belongs there too. Note that
+  radio-browser labels Vorbis, Ogg FLAC and Opus alike as "OGG": the only
+  way to pick Opus out before playing it is the word in the stream URL,
+  which is a guess, so the other Ogg streams are flagged as uncertain
+  rather than promised.
 - **AAC+ does play**, which Symphonia's codec list does not suggest: its
   AAC is LC-only, but HE-AAC is an AAC-LC core plus SBR, so ignoring SBR
   still yields audio — at half the advertised sample rate (22050 Hz,
