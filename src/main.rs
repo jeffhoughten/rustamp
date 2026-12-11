@@ -1252,6 +1252,14 @@ struct RadioNow {
     // Whatever the station last said it was playing, via ICY metadata.
     title: Option<String>,
     paused: bool,
+    // A controller adopts the metadata in a timeline only when the item id
+    // changes; with a stable id it keeps showing whatever it displayed
+    // before. So every new ICY title needs a new number. There is no Plex
+    // play queue behind a station and this is not an item in one — it
+    // exists only to mark "what is playing changed". Kept out of the status
+    // JSON: the web UI reads the title itself.
+    #[serde(skip)]
+    item_id: u64,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -1381,6 +1389,7 @@ fn set_radio_title(status: &SharedStatus, title: String) {
             return;
         }
         r.title = Some(title);
+        r.item_id += 1;
         s.generation += 1;
     }
 }
@@ -1533,6 +1542,7 @@ fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
                         favicon: favicon.clone(),
                         title: None,
                         paused: false,
+                        item_id: 1,
                     }),
                 );
                 // Let some audio arrive before probing, or the decoder reads an
@@ -4870,11 +4880,94 @@ async fn resources_handler(State(state): State<AppState>) -> impl IntoResponse {
     plex_xml(xml)
 }
 
-fn build_timeline_xml(status: &PlayerStatus, command_id: &str) -> String {
+// ICY hands us one free-text line, conventionally "Artist - Title" but with
+// nothing enforcing it. Split on the first " - " and read the halves as
+// artist and track; with no separator the whole line is the track. It is a
+// guess either way, which is why the web UI goes on showing the line
+// verbatim — this split exists only because Plex has two fields to fill.
+fn split_icy_title(title: Option<&str>, station: &str) -> (Option<String>, String) {
+    let Some(t) = title.map(str::trim).filter(|t| !t.is_empty()) else {
+        // Nothing has arrived yet, so the station is all we can name.
+        return (None, station.to_string());
+    };
+    match t.split_once(" - ") {
+        Some((a, b)) if !a.trim().is_empty() && !b.trim().is_empty() => {
+            (Some(a.trim().to_string()), b.trim().to_string())
+        }
+        _ => (None, t.to_string()),
+    }
+}
+
+// The <Track> a controller gets inline for a station, in place of the
+// library lookup it would do for a real track.
+//
+// All three of Track, Media and Part have to be here, and Part needs at
+// least one attribute: the controller maps over Media and Part
+// unconditionally and reads Part's attributes without checking they exist,
+// so a thinner element throws while it parses the poll. That loses the whole
+// timeline, not just the artwork, and looks like the player going silent.
+fn build_radio_track_xml(r: &RadioNow) -> String {
+    let (artist, title) = split_icy_title(r.title.as_deref(), &r.name);
+    let mut a: Vec<(&str, String)> = vec![
+        ("type", "track".to_string()),
+        ("title", title),
+        ("parentTitle", r.name.clone()),
+        // A live stream has no length. Reporting 0 is what keeps the
+        // controller from drawing a progress bar it cannot fill.
+        ("duration", "0".to_string()),
+        ("playQueueItemID", r.item_id.to_string()),
+    ];
+    if let Some(artist) = artist {
+        a.push(("grandparentTitle", artist));
+    }
+    if !r.favicon.is_empty() {
+        // An absolute URL is handed to the server's photo transcoder as its
+        // `url=` parameter, which fetches and resizes it — checked against
+        // PMS with a real station logo. A value that does not start with
+        // http is instead treated as a path on the server, where there is
+        // nothing to find. The server does the fetching either way, so this
+        // does not put the listener's browser in touch with the broadcaster.
+        for k in ["thumb", "parentThumb", "grandparentThumb", "art"] {
+            a.push((k, r.favicon.clone()));
+        }
+    }
+    let attrs: String = a
+        .iter()
+        .map(|(k, v)| format!(r#" {k}="{}""#, xml_escape(v)))
+        .collect();
+    format!(
+        r#"<Track{attrs}><Media duration="0"><Part duration="0" key="/radio"/></Media></Track>"#
+    )
+}
+
+fn build_timeline_xml(
+    status: &PlayerStatus,
+    command_id: &str,
+    // The controller asked for metadata in the timeline (includeMetadata=1),
+    // so it can render a track we describe rather than one it looks up.
+    include_metadata: bool,
+    // Where our own server lives. Only radio needs it: a queue carries its
+    // own machine fields, and per decision 14 those must be left alone.
+    home: &QueueInfo,
+) -> String {
+    // A station is reported as playback only to a controller that asked for
+    // inline metadata, because only that controller can show what is
+    // playing. Everything else still sees us idle, which is what decision 15
+    // was protecting: a timeline that claims to play with nothing to show
+    // and no queue behind it is worse than an honest "stopped".
+    let radio = status.radio.as_ref().filter(|_| include_metadata);
+
     let mut attrs = vec![
         ("type", "music".to_string()),
         ("itemType", "music".to_string()),
-        ("state", status.state.clone()),
+        (
+            "state",
+            match radio {
+                Some(r) if r.paused => "paused".to_string(),
+                Some(_) => "playing".to_string(),
+                None => status.state.clone(),
+            },
+        ),
         ("volume", status.volume.to_string()),
         (
             "shuffle",
@@ -4895,7 +4988,29 @@ fn build_timeline_xml(status: &PlayerStatus, command_id: &str) -> String {
         "playPause",
     ];
 
-    if let Some(idx) = status.current_index {
+    let mut track_xml = String::new();
+
+    if let Some(r) = radio {
+        // Nothing to seek within and nowhere to skip to, so offer only the
+        // controls that do something. A button the player ignores reads as a
+        // broken player.
+        controllable = vec!["volume", "stop", "playPause"];
+        attrs.push(("time", "0".to_string()));
+        // Artwork is resolved against whichever device this names, so the
+        // thumb URL below reaches the controller through our server's image
+        // transcoder. Deliberately no playQueueID: there is no Plex queue
+        // for a station and none can be built (decision 15). Plexamp's own
+        // player reports this same shape — machine fields, inline metadata,
+        // no queue — for offline playback.
+        if !home.machine_identifier.is_empty() {
+            attrs.push(("machineIdentifier", home.machine_identifier.clone()));
+            attrs.push(("protocol", home.protocol.clone()));
+            attrs.push(("address", home.address.clone()));
+            attrs.push(("port", home.port.to_string()));
+        }
+        attrs.push(("playQueueItemID", r.item_id.to_string()));
+        track_xml = build_radio_track_xml(r);
+    } else if let Some(idx) = status.current_index {
         if let Some(track) = status.queue.get(idx) {
             attrs.push(("time", status.position_ms.to_string()));
             attrs.push(("duration", track.duration_ms.to_string()));
@@ -4932,17 +5047,25 @@ fn build_timeline_xml(status: &PlayerStatus, command_id: &str) -> String {
         .map(|(k, v)| format!(r#" {k}="{}""#, xml_escape(v)))
         .collect();
 
+    // Self-closing when there is nothing inside, so a timeline without
+    // inline metadata stays byte-for-byte what it has always been.
+    let timeline = if track_xml.is_empty() {
+        format!("<Timeline{music}/>")
+    } else {
+        format!("<Timeline{music}>{track_xml}</Timeline>")
+    };
+
     format!(
         concat!(
             r#"<?xml version="1.0" encoding="UTF-8"?>"#,
             r#"<MediaContainer commandID="{cid}" location="navigation">"#,
-            r#"<Timeline{music}/>"#,
+            r#"{timeline}"#,
             r#"<Timeline type="video" state="stopped"/>"#,
             r#"<Timeline type="photo" state="stopped"/>"#,
             r#"</MediaContainer>"#,
         ),
         cid = xml_escape(command_id),
-        music = music,
+        timeline = timeline,
     )
 }
 
@@ -4952,6 +5075,10 @@ async fn timeline_poll_handler(
 ) -> impl IntoResponse {
     let command_id = params.get("commandID").cloned().unwrap_or_default();
     let wait = params.get("wait").map(|w| w == "1").unwrap_or(false);
+    let include_metadata = params
+        .get("includeMetadata")
+        .map(|v| v == "1")
+        .unwrap_or(false);
 
     if wait {
         // Long-poll: hold until something changes, but never longer than the
@@ -4967,7 +5094,12 @@ async fn timeline_poll_handler(
     }
 
     let snapshot = state.status.lock().unwrap().clone();
-    plex_xml(build_timeline_xml(&snapshot, &command_id))
+    plex_xml(build_timeline_xml(
+        &snapshot,
+        &command_id,
+        include_metadata,
+        &state.local_queue_info(),
+    ))
 }
 
 async fn timeline_subscribe_handler() -> impl IntoResponse {

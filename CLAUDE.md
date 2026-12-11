@@ -128,11 +128,14 @@ Each of these cost real debugging. They look arbitrary; they aren't.
 
 15. **Internet radio is a separate mode, not a queue entry.** A station
     lives in `PlayerStatus::radio`, deliberately apart from `state` and the
-    queue, so `build_timeline_xml` keeps reporting `stopped` and carries no
-    `playQueueID`. Making radio look like playback to Plex would hand
-    controllers a timeline that claims to be playing with no queue behind
-    it — which per decision 2 is exactly what makes them stop the player.
-    There is no Plex play queue for a station and no way to build one.
+    queue. `status.state` stays `stopped` while one plays, and there is no
+    Plex play queue for a station and no way to build one.
+
+    What a *controller* sees is a narrower question, answered by decision
+    17: `build_timeline_xml` reports a station as playback only to a
+    controller that asked for inline metadata. Everything else still sees
+    `stopped`. Do not make radio flow through `state` or the queue to get
+    there — the web UI, the prefetcher and the PMS reporter all read those.
 
 16. **The radio reader is forward-only and its buffer is bounded.**
     `rodio::Decoder::new` requires `Read + Seek`, which a live stream cannot
@@ -147,6 +150,48 @@ Each of these cost real debugging. They look arbitrary; they aren't.
     *not* applied here: a stream has no earlier position to go back to. A
     stall deadline ends a dead stream instead of wedging the transport
     controls.
+
+17. **A station reaches Plex as inline timeline metadata, gated on
+    `includeMetadata=1`.** Controllers poll
+    `/player/timeline/poll?includeMetadata=1`; given that flag, a `<Track>`
+    nested in `<Timeline>` is what they display, *instead of* looking up a
+    `ratingKey` on the server. That is the only channel a station has, since
+    it has no `ratingKey` to be looked up. Four parts of this are
+    load-bearing:
+
+    - **The gate.** Without `includeMetadata=1` the station is not reported
+      at all and the timeline still says `stopped`. A controller that cannot
+      render what we describe has no business being told we are playing, and
+      this keeps decision 2's blast radius down to controllers that can.
+    - **`Track`, `Media` and `Part` must all be present, and `Part` needs at
+      least one attribute.** The controller maps over `Media` and `Part`
+      unconditionally and reads `Part`'s attributes without checking they
+      exist, so a thinner element throws while it parses the poll. That
+      loses the *whole* timeline, not just the artwork, which reads as the
+      player having died rather than as bad metadata.
+    - **`playQueueItemID` on the `<Track>` is the adoption gate.** A
+      controller swaps in new metadata only when that id differs from the
+      one it is showing; with a fixed id it keeps displaying the previous
+      track forever. So `RadioNow::item_id` advances on each *new* ICY
+      title and not otherwise — ICY repeats the same title on every
+      metadata interval, and bumping on each would have the controller
+      re-adopt several times a second.
+    - **The thumb must be an absolute URL.** A value that does not start
+      with `http` is treated as a path on the Plex server, where a station
+      logo does not exist. An absolute one is passed to the server's photo
+      transcoder as its `url=` parameter, which fetches and resizes it
+      — verified against PMS 1.43.5 with a real station logo. This needs
+      `machineIdentifier` on the timeline, because artwork resolves against
+      whichever device that names.
+
+    Still no `playQueueID`, per decision 15. Plexamp's own player reports
+    this same shape — machine fields, inline metadata, no queue — for
+    offline playback, so it is a shape controllers expect.
+
+    What this does **not** do is reach the server's dashboard, other
+    people's clients, or scrobbling. Those read `/:/timeline`, whose fields
+    are all identifiers into a library (`ratingKey`, `key`), with nowhere to
+    put a title or an image. There is no way to publish a station there.
 
 ## Conventions
 
@@ -170,7 +215,10 @@ Each of these cost real debugging. They look arbitrary; they aren't.
   `/api/radio/icon` rather than loaded from the broadcaster, so the page
   stays on one origin and only the daemon talks to those hosts.
   Pointing an `<img>` straight at a `favicon` URL would tell every station in
-  the list who is looking and when.
+  the list who is looking and when. The timeline's `thumb` (decision 17) is
+  the one place a broadcaster URL leaves the daemon unproxied, and it still
+  obeys the point of the rule: the fetch is done by PMS's photo transcoder,
+  not by anyone's browser.
 - `err_response` is what the web UI shows the user, so it formats with
   `{e:#}` too. Without the chain, a refused connection arrives as "error
   sending request for url (...)" — which reads as a bug in our request
@@ -221,9 +269,18 @@ much. Manual checks that catch most regressions:
 
 - Tune in a station from the Radio tab: the transport bar should show the
   station, then switch to the track name once an ICY title arrives. Check
-  that a Plex controller still sees the player as idle while it plays
-  (regression test for decision 15), and that pausing for a minute and
-  resuming comes back near live rather than a minute behind.
+  that pausing for a minute and resuming comes back near live rather than a
+  minute behind.
+- With a station playing, open the phone app on this player: it should show
+  the ICY title, the station as the album, and the station logo as artwork,
+  and should *keep playing* when you open the browse view (decision 2's
+  regression test, which decision 17 is the most likely thing to break).
+  Watch one track change: the title must follow it. Then stop from the phone
+  and confirm the player stops.
+- Poll the timeline by hand both ways and confirm the gate holds:
+  `curl 'http://PLAYER:32500/player/timeline/poll?commandID=1'` must say
+  `state="stopped"` with no `<Track>` while a station plays, and the same
+  URL with `&includeMetadata=1` must say `state="playing"` with one.
 
 When the phone misbehaves and nothing appears on stderr, run the daemon with
 `RUSTAMP_DEBUG_COMPANION=1`. It logs every companion request and its
