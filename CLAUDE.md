@@ -193,6 +193,40 @@ Each of these cost real debugging. They look arbitrary; they aren't.
     are all identifiers into a library (`ratingKey`, `key`), with nowhere to
     put a title or an image. There is no way to publish a station there.
 
+18. **User choices live in `settings.json`, not in `config.json`.** The
+    config file holds credentials, is read before anything else runs, and is
+    rewritten by the claim flow; settings are written whenever the user
+    changes something. Keeping them apart means a damaged settings file
+    costs the user their choices and nothing else — the player still
+    starts, and `load_settings` says so on stderr and leaves the file alone
+    rather than overwriting it, so it can be recovered.
+
+    `save_settings` writes a temporary file and renames it over the real
+    one. A Pi loses power mid-write sooner or later, and `fs::write` onto
+    the live file would leave a truncated one. The rename replaces an
+    existing file on every target, Windows included — checked, because
+    POSIX rename semantics are not a given there.
+
+    Every field is `#[serde(default)]`, so a file from an older build loads
+    and a file from a newer one survives a rollback instead of being
+    discarded wholesale.
+
+19. **Radio favorites store the whole station record, not the uuid.**
+    radio-browser is a third party that goes down, rate-limits and drops
+    entries, and a favorites list that cannot be drawn or played without it
+    would not be worth much. The stored record is also what gets played:
+    `radio_play_handler` already re-resolves by uuid and falls back to the
+    url it was handed, so a favorite keeps working both when the station
+    moves and when radio-browser cannot be reached.
+
+    `/api/radio/favorites/add` takes the record in the request body rather
+    than re-fetching it by uuid, so starring a station costs no round trip
+    to radio-browser and works from the favorites list itself. Adding one
+    that is already saved refreshes the stored copy and moves it to the
+    front; its url or logo may have changed since. There is a cap, because
+    these handlers answer anyone who can reach the daemon and an unbounded
+    list on an SD card is a worse failure than a refusal.
+
 ## Conventions
 
 - Comments explain *why*, not what. The non-obvious constraints above are
@@ -277,6 +311,13 @@ much. Manual checks that catch most regressions:
   regression test, which decision 17 is the most likely thing to break).
   Watch one track change: the title must follow it. Then stop from the phone
   and confirm the player stops.
+- Star a station, reload the page, and confirm the Radio tab opens on the
+  favorites list with the star still filled. Star one from a search and
+  check it shows as starred in the top list too. Unstar from inside the
+  favorites view and confirm the row goes. Clicking a star must not start
+  the station playing.
+- Play a station from the favorites list: a stored record has to be enough
+  to play from, with no lookup.
 - Poll the timeline by hand both ways and confirm the gate holds:
   `curl 'http://PLAYER:32500/player/timeline/poll?commandID=1'` must say
   `state="stopped"` with no `<Track>` while a station plays, and the same
@@ -351,6 +392,13 @@ Not planned: video, photos, Tidal, speaker groups.
 - Claim codes from plex.tv/claim expire in a few minutes.
 - The config file at `~/.config/rustamp/config.json` holds a live Plex
   auth token. Never commit it, never paste it in logs or issues.
+  `settings.json` beside it holds no credentials, so it is safe to attach
+  to an issue.
+- `dirs_config_dir()` honours `XDG_CONFIG_HOME` first, which is the way to
+  run a second instance for testing without touching your real config or
+  favorites. Registration with plex.tv is the one thing a test run must not
+  do: it would add a device to the account. There is no flag for that, so
+  gate the `spawn_registration_task` call temporarily and put it back.
 - A library can hold an unmatched local album (`guid = local://…`) that
   shares a title with a properly matched one, so the same album name
   appears twice with different artwork and track counts. Plex's own clients

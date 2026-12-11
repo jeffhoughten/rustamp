@@ -88,6 +88,76 @@ fn save_config(cfg: &Config) -> anyhow::Result<()> {
     Ok(())
 }
 
+// ---------- Persistent settings ----------
+
+// What the user has chosen, as opposed to what the claim flow established.
+// Kept out of `Config` on purpose: that file holds credentials, is read
+// before anything else runs, and is rewritten by re-claiming. Settings are
+// written whenever the user changes something, which is a different risk -
+// so a damaged settings file costs the user their choices and nothing more,
+// and the player still starts.
+//
+// Every field defaults, so a file written by an older build loads here and a
+// file written by this one still loads after a rollback.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+struct Settings {
+    // Whole station records, not just ids. radio-browser is a third party
+    // that goes down, rate-limits and drops entries, and a favorites list
+    // that cannot be drawn or played without it would not be worth much.
+    // `radio_play_handler` already re-resolves a station by uuid and falls
+    // back to the url it was handed, so a stored record keeps working when
+    // the station moves and when radio-browser cannot be reached.
+    #[serde(default)]
+    radio_favorites: Vec<Station>,
+}
+
+// Not a limit anyone should reach by using the app; it is there because
+// these handlers answer anyone who can reach the daemon, and an unbounded
+// list on a Pi's SD card is a worse failure than a refusal.
+const MAX_FAVORITES: usize = 500;
+
+fn settings_path() -> anyhow::Result<PathBuf> {
+    let mut dir = dirs_config_dir()?;
+    dir.push("rustamp");
+    std::fs::create_dir_all(&dir)?;
+    dir.push("settings.json");
+    Ok(dir)
+}
+
+// Missing is normal and silent - nobody has set anything yet. Present but
+// unreadable is worth a word: the alternative is a favorites list that
+// empties itself at startup with no explanation.
+fn load_settings() -> Settings {
+    let Ok(path) = settings_path() else {
+        return Settings::default();
+    };
+    match std::fs::read_to_string(&path) {
+        Ok(text) => match serde_json::from_str(&text) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!(
+                    "could not read {path:?} ({e}); starting with no saved settings. The file is still there, so move it aside rather than losing it."
+                );
+                Settings::default()
+            }
+        },
+        Err(_) => Settings::default(),
+    }
+}
+
+// Written to a temporary file and renamed into place. A Pi loses power mid
+// write sooner or later, and `fs::write` straight onto the real file would
+// leave a truncated one that `load_settings` then discards. The rename
+// replaces an existing file on every target we build for, Windows included
+// — checked, because POSIX rename semantics are not a given there.
+fn save_settings(settings: &Settings) -> anyhow::Result<()> {
+    let path = settings_path()?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, serde_json::to_string_pretty(settings)?)?;
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
 // The client identifier is needed by plex_headers() everywhere, so it's
 // stashed in a global once at startup rather than threaded through every call.
 static CLIENT_IDENTIFIER: OnceLock<String> = OnceLock::new();
@@ -2312,6 +2382,15 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   .codec.bad { color: #cf7b7b; border-bottom-color: #6b3434; }
   .sicon { width: 36px; height: 36px; border-radius: 6px; object-fit: cover; }
   .sicon.ph { font-size: 18px; }
+  /* Always drawn, not revealed on hover like .acts: a saved station has to
+     read as saved at a glance, and on a phone there is no hover at all. */
+  .fav {
+    background: none; border: 0; padding: 0 4px; cursor: pointer;
+    font-size: 16px; line-height: 1; color: var(--muted); opacity: .3;
+  }
+  .tracks li:hover .fav { opacity: .7; }
+  .fav.on, .tracks li:hover .fav.on { color: var(--accent); opacity: 1; }
+  .btn.ghost.on { color: var(--accent); border-color: var(--accent); }
 
   /* Search */
   #q {
@@ -2546,11 +2625,19 @@ function art(path, size, cls, lazy) {
 // artist, which on a compilation reads "Various Artists".
 const trackArtist = t => t.originalTitle || t.grandparentTitle || "";
 const fmt = ms => { const s = Math.floor((ms||0)/1000); return `${Math.floor(s/60)}:${String(s%60).padStart(2,"0")}`; };
-const post = async (url) => {
+// Returns whether the server agreed, so a caller that is about to change
+// what the page shows can wait and find out. Most callers fire and forget.
+const post = async (url, body) => {
   try {
-    const r = await fetch(url, { method: "POST" });
+    const opt = { method: "POST" };
+    if (body !== undefined) {
+      opt.headers = { "Content-Type": "application/json" };
+      opt.body = JSON.stringify(body);
+    }
+    const r = await fetch(url, opt);
     if (!r.ok) toast(`${r.status}: ${(await r.text()).slice(0, 200)}`);
-  } catch (e) { toast(String(e)); }
+    return r.ok;
+  } catch (e) { toast(String(e)); return false; }
 };
 let toastTimer;
 function toast(msg) {
@@ -2767,24 +2854,43 @@ function codecNote(st) {
   return [cls, note];
 }
 
-// Internet radio, from radio-browser.info. Station artwork is deliberately not
-// shown: those are third-party URLs, and the UI loads no external assets.
+// Internet radio, from radio-browser.info. Station artwork is proxied through
+// /api/radio/icon rather than loaded from the broadcaster; see that handler
+// for why. Favorites live on the daemon, not in this browser: the player is
+// driven from a phone as well as a laptop and both should see one list.
 async function sectionRadio() {
   const box = document.createElement("div");
   const bar = el(`<div class="radiobar">
       <input type="search" placeholder="Search stations" autocomplete="off" spellcheck="false">
+      <button class="btn ghost" id="favonly" title="Show saved stations">&#9733; Favorites</button>
       <span class="hint">most listened to, worldwide</span>
     </div>`);
   const list = document.createElement("div");
   box.appendChild(bar);
   box.appendChild(list);
   const input = bar.querySelector("input");
+  const favBtn = bar.querySelector("button");
   const hint = bar.querySelector(".hint");
 
-  const render = (stations) => {
+  // The saved records, newest first, plus their ids for drawing stars on any
+  // list. Held here rather than re-fetched per render: every browse and
+  // search needs to know which rows are starred.
+  let favs = [], favSet = new Set(), showingFavs = false, lastQuery = "";
+
+  const loadFavs = async () => {
+    try {
+      favs = await (await fetch("/api/radio/favorites")).json();
+    } catch (e) {
+      favs = [];
+      toast("Could not read favorites: " + e);
+    }
+    favSet = new Set(favs.map(f => f.stationuuid));
+  };
+
+  const render = (stations, emptyMsg) => {
     list.innerHTML = "";
     if (!stations.length) {
-      list.appendChild(el(`<div class="empty">No stations found.</div>`));
+      list.appendChild(el(`<div class="empty">${esc(emptyMsg)}</div>`));
       return;
     }
     const ul = document.createElement("ul");
@@ -2805,6 +2911,32 @@ async function sectionRadio() {
         + "&name=" + encodeURIComponent(st.name)
         + "&favicon=" + encodeURIComponent(st.favicon || "")
         + "&url=" + encodeURIComponent(st.url_resolved || ""));
+
+      const star = el(`<button class="fav">&#9733;</button>`);
+      const paintStar = () => {
+        const on = favSet.has(st.stationuuid);
+        star.classList.toggle("on", on);
+        star.title = on ? "Remove from favorites" : "Save to favorites";
+      };
+      paintStar();
+      star.onclick = async (ev) => {
+        // Without this the row behind the star starts playing the station.
+        ev.stopPropagation();
+        const on = favSet.has(st.stationuuid);
+        const ok = on
+          ? await post("/api/radio/favorites/remove?uuid=" + encodeURIComponent(st.stationuuid))
+          : await post("/api/radio/favorites/add", st);
+        // Leave the star alone if the daemon refused, so what is drawn is
+        // what was actually saved rather than what was asked for.
+        if (!ok) return;
+        favs = favs.filter(f => f.stationuuid !== st.stationuuid);
+        if (on) favSet.delete(st.stationuuid);
+        else { favSet.add(st.stationuuid); favs.unshift(st); }
+        paintStar();
+        // In the favorites view the row has just stopped belonging here.
+        if (showingFavs) showFavorites();
+      };
+      li.insertBefore(star, li.querySelector(".d"));
       ul.appendChild(li);
     });
     list.appendChild(ul);
@@ -2813,17 +2945,35 @@ async function sectionRadio() {
     lazyArt(list);
   };
 
+  const showFavorites = () => {
+    showingFavs = true;
+    favBtn.classList.add("on");
+    hint.textContent = favs.length === 1 ? "1 favorite" : `${favs.length} favorites`;
+    render(favs, "No favorites yet. Star a station to keep it here.");
+  };
+
   const run = async (q) => {
+    showingFavs = false;
+    lastQuery = q;
+    favBtn.classList.remove("on");
     list.innerHTML = "";
     list.appendChild(el(`<div class="busy">Loading&#8230;</div>`));
     hint.textContent = q ? `results for "${q}"` : "most listened to, worldwide";
     try {
       const url = q ? "/api/radio/search?q=" + encodeURIComponent(q) : "/api/radio/top";
-      render(await (await fetch(url)).json());
+      render(await (await fetch(url)).json(), "No stations found.");
     } catch (e) {
       list.innerHTML = "";
       toast(String(e));
     }
+  };
+
+  favBtn.onclick = async () => {
+    if (showingFavs) return run(lastQuery);
+    // Re-read rather than trust what this page last saw: the phone may have
+    // starred something since.
+    await loadFavs();
+    showFavorites();
   };
 
   let timer;
@@ -2832,7 +2982,11 @@ async function sectionRadio() {
     const q = input.value.trim();
     timer = setTimeout(() => run(q.length >= 2 ? q : ""), 300);
   };
-  await run("");
+
+  await loadFavs();
+  // Someone who has saved stations came to this tab for those, not for the
+  // worldwide top 80.
+  if (favs.length) showFavorites(); else await run("");
   return box;
 }
 
@@ -3344,6 +3498,8 @@ struct AppState {
     // a phone may live on a different address (and use a different token)
     // than our configured one, and edits/refreshes must keep using it.
     queue_source: Arc<Mutex<(String, String)>>,
+    // What the user has chosen, mirrored to settings.json on every change.
+    settings: Arc<Mutex<Settings>>,
 }
 
 // Raw PMS JSON for library listings, cached briefly. Passing the bytes
@@ -4516,6 +4672,73 @@ async fn radio_top_handler(State(state): State<AppState>) -> axum::response::Res
     }
 }
 
+// GET /api/radio/favorites — the saved stations, most recently added first.
+async fn radio_favorites_handler(State(state): State<AppState>) -> axum::response::Response {
+    let favs = state.settings.lock().unwrap().radio_favorites.clone();
+    Json(favs).into_response()
+}
+
+// Applies a change to the favorites and writes the file. The lock is held
+// across the write so two requests cannot interleave and lose one of the two
+// changes; the file is a few KB, so this is microseconds, not a stall.
+fn edit_favorites(
+    state: &AppState,
+    f: impl FnOnce(&mut Vec<Station>) -> Result<(), (StatusCode, String)>,
+) -> axum::response::Response {
+    let mut settings = state.settings.lock().unwrap();
+    if let Err((code, msg)) = f(&mut settings.radio_favorites) {
+        return (code, msg).into_response();
+    }
+    if let Err(e) = save_settings(&settings) {
+        // The change is live in memory but will not survive a restart, and
+        // only the user can fix whatever is wrong with the file or the disk.
+        eprintln!("could not save settings: {e:#}");
+        return err_response(e);
+    }
+    StatusCode::OK.into_response()
+}
+
+// POST /api/radio/favorites/add — body is the station record, as
+// radio-browser gave it to the page. Taken from the request rather than
+// re-fetched by uuid so that starring a station needs no second round trip
+// to radio-browser, and works from the favorites list itself.
+async fn radio_favorite_add_handler(
+    State(state): State<AppState>,
+    Json(station): Json<Station>,
+) -> axum::response::Response {
+    if station.stationuuid.is_empty() {
+        return (StatusCode::BAD_REQUEST, "station has no stationuuid").into_response();
+    }
+    edit_favorites(&state, move |favs| {
+        // Starring one that is already there refreshes the stored record and
+        // moves it to the front, which is what re-adding is for: the url or
+        // the logo may have changed since it was saved.
+        favs.retain(|f| f.stationuuid != station.stationuuid);
+        if favs.len() >= MAX_FAVORITES {
+            return Err((
+                StatusCode::INSUFFICIENT_STORAGE,
+                format!("{MAX_FAVORITES} favorites is the limit; remove one first"),
+            ));
+        }
+        favs.insert(0, station);
+        Ok(())
+    })
+}
+
+// POST /api/radio/favorites/remove?uuid=
+async fn radio_favorite_remove_handler(
+    State(state): State<AppState>,
+    axum::extract::Query(params): axum::extract::Query<Params>,
+) -> axum::response::Response {
+    let Some(uuid) = params.get("uuid").cloned() else {
+        return (StatusCode::BAD_REQUEST, "missing uuid").into_response();
+    };
+    edit_favorites(&state, move |favs| {
+        favs.retain(|f| f.stationuuid != uuid);
+        Ok(())
+    })
+}
+
 #[derive(Deserialize)]
 struct RadioClick {
     #[serde(default)]
@@ -5406,6 +5629,7 @@ async fn main() -> anyhow::Result<()> {
         icon_cache: Arc::new(Mutex::new(ThumbCache::with_budget(16 * 1024 * 1024))),
         listing_cache: Arc::new(Mutex::new(ListingCache::default())),
         queue_source: Arc::new(Mutex::new((cfg.server_url.clone(), cfg.token.clone()))),
+        settings: Arc::new(Mutex::new(load_settings())),
     };
 
     spawn_timeline_reporter(&state);
@@ -5429,6 +5653,9 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/radio/top", get(radio_top_handler))
         .route("/api/radio/play", post(radio_play_handler))
         .route("/api/radio/icon", get(radio_icon_handler))
+        .route("/api/radio/favorites", get(radio_favorites_handler))
+        .route("/api/radio/favorites/add", post(radio_favorite_add_handler))
+        .route("/api/radio/favorites/remove", post(radio_favorite_remove_handler))
         .route("/api/rate", post(rate_handler))
         .route("/api/lyrics/:rating_key", get(lyrics_handler))
         .route("/api/search", get(search_handler))
