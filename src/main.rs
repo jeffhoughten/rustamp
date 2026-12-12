@@ -3928,7 +3928,69 @@ impl ListingCache {
     }
 }
 
-async fn cached_listing(state: &AppState, path: &str) -> axum::response::Response {
+// PMS attributes that none of the four listings render. Excluding them at
+// the source is the only cut that also saves the hop *into* the player,
+// which on a weak wireless link is half the wait: it takes the songs
+// listing from 3.85 MB to 1.97 MB before it is sent twice.
+//
+// `excludeElements` is not the same lever and barely helps here — notably
+// it will not drop `Image`, which is 35% of what survives this cut. That is
+// what `project` is for.
+const LISTING_EXCLUDE: &str = "summary,guid,parentGuid,grandparentGuid,art,grandparentArt,\
+parentThumb,grandparentThumb,key,parentKey,grandparentKey,titleSort,addedAt,updatedAt,\
+lastViewedAt,viewCount,skipCount,ratingCount,librarySectionID,librarySectionTitle,\
+librarySectionUUID";
+
+// The fields each view actually draws. Everything else PMS sends is dropped
+// before the page ever sees it — measured on a 3473-track library, that is
+// 1.97 MB down to 0.40 MB, and the player's link is the slow part.
+//
+// These lists are load-bearing in a quiet way: read a new field in the page
+// without adding it here and it arrives undefined, which shows up as a blank
+// label rather than an error. The matching reader is named beside each one.
+const KEEP_ARTISTS: &[&str] = &["ratingKey", "title", "thumb", "Genre"]; // sectionArtists
+const KEEP_ALBUMS: &[&str] = &["ratingKey", "title", "thumb", "parentTitle", "year"]; // sectionAlbums
+const KEEP_TRACKS: &[&str] = &[
+    "ratingKey",
+    "title",
+    "duration",
+    "index",
+    "originalTitle",
+    "grandparentTitle",
+]; // sectionSongs
+// /api/browse serves an artist's albums *and* an album's tracks, so it needs
+// both sets; showAlbum reads parentTitle off whichever card was clicked.
+const KEEP_CHILDREN: &[&str] = &[
+    "ratingKey",
+    "title",
+    "thumb",
+    "parentTitle",
+    "year",
+    "duration",
+    "index",
+    "originalTitle",
+    "grandparentTitle",
+];
+
+// Drops every field of every item that `keep` does not name. Returns None if
+// the body is not the shape we expect, and the caller then passes PMS's bytes
+// through untouched: a listing that is bigger than it needs to be is a great
+// deal better than a library that will not open.
+fn project_listing(bytes: &[u8], keep: &[&str]) -> Option<Vec<u8>> {
+    let mut v: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let items = v
+        .get_mut("MediaContainer")?
+        .get_mut("Metadata")?
+        .as_array_mut()?;
+    for item in items.iter_mut() {
+        if let Some(obj) = item.as_object_mut() {
+            obj.retain(|k, _| keep.contains(&k.as_str()));
+        }
+    }
+    serde_json::to_vec(&v).ok()
+}
+
+async fn cached_listing(state: &AppState, path: &str, keep: &[&str]) -> axum::response::Response {
     if let Some(b) = state.listing_cache.lock().unwrap().get(path) {
         return ([("Content-Type", "application/json")], b.as_ref().clone()).into_response();
     }
@@ -3937,11 +3999,10 @@ async fn cached_listing(state: &AppState, path: &str) -> axum::response::Respons
     match plex_headers(req).send().await {
         Ok(resp) if resp.status().is_success() => match resp.bytes().await {
             Ok(b) => {
-                let bytes = state
-                    .listing_cache
-                    .lock()
-                    .unwrap()
-                    .put(path.to_string(), b.to_vec());
+                // Cache what we send, not what PMS sent, so the projection is
+                // paid for once per listing rather than once per view.
+                let slim = project_listing(&b, keep).unwrap_or_else(|| b.to_vec());
+                let bytes = state.listing_cache.lock().unwrap().put(path.to_string(), slim);
                 ([("Content-Type", "application/json")], bytes.as_ref().clone()).into_response()
             }
             Err(e) => err_response(e.into()),
@@ -4628,7 +4689,8 @@ async fn section_items_handler(
 ) -> axum::response::Response {
     cached_listing(
         &state,
-        &format!("/library/sections/{section_key}/all?excludeFields=summary"),
+        &format!("/library/sections/{section_key}/all?excludeFields={LISTING_EXCLUDE}"),
+        KEEP_ARTISTS,
     )
     .await
 }
@@ -4646,7 +4708,10 @@ async fn section_albums_handler(
 ) -> axum::response::Response {
     cached_listing(
         &state,
-        &format!("/library/sections/{section_key}/all?type=9&sort=title&excludeFields=summary"),
+        &format!(
+            "/library/sections/{section_key}/all?type=9&sort=title&excludeFields={LISTING_EXCLUDE}"
+        ),
+        KEEP_ALBUMS,
     )
     .await
 }
@@ -4661,7 +4726,11 @@ async fn section_tracks_handler(
         // list shows title, artist and duration, and plays through
         // /api/play/{ratingKey}, which builds the queue server-side - the
         // part keys are never read here.
-        &format!("/library/sections/{section_key}/all?type=10&sort=title&excludeElements=Media"),
+        &format!(
+            "/library/sections/{section_key}/all?type=10&sort=title&excludeElements=Media\
+&excludeFields={LISTING_EXCLUDE}"
+        ),
+        KEEP_TRACKS,
     )
     .await
 }
@@ -4670,7 +4739,12 @@ async fn browse_handler(
     State(state): State<AppState>,
     Path(rating_key): Path<String>,
 ) -> axum::response::Response {
-    cached_listing(&state, &format!("/library/metadata/{rating_key}/children")).await
+    cached_listing(
+        &state,
+        &format!("/library/metadata/{rating_key}/children?excludeFields={LISTING_EXCLUDE}"),
+        KEEP_CHILDREN,
+    )
+    .await
 }
 
 // Grouped the way the UI renders it, so the browser doesn't have to walk

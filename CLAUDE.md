@@ -262,6 +262,29 @@ Each of these cost real debugging. They look arbitrary; they aren't.
     Lower and neighbouring bands pull on each other; higher and the dips
     between them ring.
 
+21. **Listings are cut twice, and the keep-lists are load-bearing.** PMS
+    sends a great deal the page never draws. Measured on a 3473-track
+    library: the songs listing is 3.85 MB raw, and what the list actually
+    renders is 0.40 MB. On a weak wireless link that difference *is* the
+    web UI's speed, so `cached_listing` takes both cuts.
+
+    - **`excludeFields`** stops PMS sending what it can leave out, which is
+      the only cut that also saves the hop *into* the player — 3.85 MB to
+      1.97 MB, before it crosses the network a second time. Note that
+      `excludeElements` is a different lever and will *not* drop `Image`,
+      which is 35% of what survives the first cut; don't reach for it
+      expecting otherwise.
+    - **`project_listing`** then keeps only the fields the view draws, per
+      endpoint. It caches what it sends rather than what PMS sent, so the
+      parse is paid once per listing, not once per view.
+
+    The keep-lists fail quietly in one direction: read a field in the page
+    that is not in the matching list and it arrives `undefined`, which draws
+    as a blank label rather than an error. Each list names its reader in a
+    comment for that reason. `project_listing` returning None falls back to
+    PMS's bytes untouched — an oversized listing beats a library that will
+    not open.
+
 ## Conventions
 
 - Comments explain *why*, not what. The non-obvious constraints above are
@@ -459,6 +482,23 @@ Not planned: video, photos, Tidal, speaker groups.
   "fix" it by deduplicating on title, which would hide real tracks.
 - Transcode sessions do not close themselves. If transcoding starts
   failing with 400, check `/transcode/sessions` for one left open.
+- A web UI that feels slow, where clicking a song takes ten seconds and
+  adding to the queue seems to fail, is worth measuring before it is
+  debugged. Check the daemon first: if small requests are answered in tens
+  of milliseconds and throughput is flat across payload sizes, the daemon is
+  fine and the link is the problem — a flat rate regardless of size is a
+  link ceiling, not CPU. Seen in practice at 520 KB/s against PMS's
+  3.6 MB/s on the same LAN, which made the songs listing take 7.4 s; the
+  browser's ~6 connections per host then queue the play request behind it,
+  and that is what reads as "the queue is broken".
+
+  On the Pi's BusyBox userland `ip -s` and often `iw` are absent, but
+  wpa_supplicant must be there for WPA to associate:
+  `wpa_cli signal_poll` reports `RSSI` and `LINKSPEED` without them, and
+  `/proc/net/dev` always exists. A `LINKSPEED` of 5 is 802.11b's floor,
+  which the rate controller falls back to around -71 dBm. This is adaptive,
+  so the same build can be fast one week and slow the next with nothing
+  changed in software — don't assume a deploy caused it.
 - An empty web UI with artwork missing everywhere, while the phone plays
   fine, means `server_url` in the config no longer reaches the server —
   usually because its DHCP lease moved it. Phone-started playback survives
