@@ -90,6 +90,77 @@ fn save_config(cfg: &Config) -> anyhow::Result<()> {
 
 // ---------- Persistent settings ----------
 
+// A graphic equaliser in ISO octave bands. The centre frequencies are a
+// constant rather than part of the settings, so a settings file is ten
+// numbers and cannot ask for a filter the player does not implement.
+const EQ_BANDS: [f32; 10] = [
+    31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0,
+];
+
+// Enough to correct a room or a bad master. Wider would mostly let someone
+// build a curve that clips everything and sounds broken.
+const EQ_MAX_DB: f32 = 12.0;
+
+// Q for bands one octave apart: 2^(N/2)/(2^N - 1) with N = 1. Lower and
+// neighbouring bands pull on each other, so moving one slider moves the
+// curve either side of it; higher and the dips between bands ring.
+const EQ_Q: f32 = std::f32::consts::SQRT_2;
+
+// Keeps a value a settings file or an HTTP request supplied inside the range
+// the filters are designed for. NaN is checked for because it propagates:
+// one NaN sample entering a biquad stays in its history and every sample
+// after it comes out NaN, which is silence that does not come back without
+// a restart.
+fn clamp_db(v: f32) -> f32 {
+    if v.is_nan() {
+        0.0
+    } else {
+        v.clamp(-EQ_MAX_DB, EQ_MAX_DB)
+    }
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+struct EqSettings {
+    #[serde(default)]
+    enabled: bool,
+    // Attenuates everything ahead of the bands, to make room for boosts
+    // without clipping. Boosting bands and leaving this at 0 is what clips.
+    #[serde(default)]
+    preamp_db: f32,
+    // dB per band, in EQ_BANDS order. All zero is flat.
+    #[serde(default)]
+    bands: Vec<f32>,
+}
+
+impl Default for EqSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            preamp_db: 0.0,
+            bands: vec![0.0; EQ_BANDS.len()],
+        }
+    }
+}
+
+impl EqSettings {
+    // A file from another build, or a request from anyone who can reach the
+    // daemon, can carry any number of any value. Fixing the shape in one
+    // place means the filter code can index the bands without checking.
+    fn sanitized(mut self) -> Self {
+        self.bands.resize(EQ_BANDS.len(), 0.0);
+        for g in &mut self.bands {
+            *g = clamp_db(*g);
+        }
+        self.preamp_db = clamp_db(self.preamp_db);
+        self
+    }
+
+    fn is_flat(&self) -> bool {
+        self.preamp_db == 0.0 && self.bands.iter().all(|g| *g == 0.0)
+    }
+}
+
+
 // What the user has chosen, as opposed to what the claim flow established.
 // Kept out of `Config` on purpose: that file holds credentials, is read
 // before anything else runs, and is rewritten by re-claiming. Settings are
@@ -109,6 +180,8 @@ struct Settings {
     // the station moves and when radio-browser cannot be reached.
     #[serde(default)]
     radio_favorites: Vec<Station>,
+    #[serde(default)]
+    eq: EqSettings,
 }
 
 // Not a limit anyone should reach by using the app; it is there because
@@ -1278,6 +1351,7 @@ enum PlayerCmd {
     SkipTo(usize),
     Seek(u64),
     SetVolume(u8),
+    SetEq(EqSettings),
     SetRepeat(u8),
     SetShuffle(bool),
     // The player holds its own copy of each track, so a rating set from the
@@ -1341,6 +1415,10 @@ struct PlayerStatus {
     state: String,
     position_ms: u64,
     volume: u8,
+    // What the equaliser is set to. Published here, rather than read back
+    // from settings.json, so the web UI learns about a change made from
+    // another browser the same way it learns about volume.
+    eq: EqSettings,
     // 0 off, 1 this track, 2 the queue.
     repeat: u8,
     // Set while an internet radio stream is playing. Deliberately separate
@@ -1427,6 +1505,12 @@ fn set_serial(status: &SharedStatus, serial: u64) {
 
 // Separate from set_status so the repeat mode survives every ordinary status
 // update without threading it through all of them.
+fn set_eq(status: &SharedStatus, eq: &EqSettings) {
+    let mut s = status.lock().unwrap();
+    s.eq = eq.clone();
+    s.generation += 1;
+}
+
 fn set_repeat(status: &SharedStatus, repeat: u8) {
     let mut s = status.lock().unwrap();
     s.repeat = repeat;
@@ -1527,17 +1611,161 @@ fn make_decoder(
     Ok(rodio::Decoder::new(std::io::Cursor::new(bytes.clone()))?)
 }
 
+// One peaking-EQ section from the RBJ cookbook, as direct form I. Direct
+// form I because its state is the recent input and output rather than an
+// internal accumulator, so new coefficients can be dropped in between
+// samples — which is what dragging a slider does — and the filter carries
+// on from where it was instead of jumping.
+#[derive(Clone, Copy, Default)]
+struct Biquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    x1: f32,
+    x2: f32,
+    y1: f32,
+    y2: f32,
+}
+
+impl Biquad {
+    // Passes everything through unchanged. Used for a band the output rate
+    // cannot carry, so the number of bands never depends on the device.
+    fn flat() -> Self {
+        Self {
+            b0: 1.0,
+            ..Default::default()
+        }
+    }
+
+    fn peaking(freq: f32, q: f32, gain_db: f32, rate: f32) -> Self {
+        let a = 10f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f32::consts::PI * freq / rate;
+        let alpha = w0.sin() / (2.0 * q);
+        let cos_w0 = w0.cos();
+        let a0 = 1.0 + alpha / a;
+        Self {
+            b0: (1.0 + alpha * a) / a0,
+            b1: -2.0 * cos_w0 / a0,
+            b2: (1.0 - alpha * a) / a0,
+            a1: -2.0 * cos_w0 / a0,
+            a2: (1.0 - alpha / a) / a0,
+            ..Default::default()
+        }
+    }
+
+    // Takes the new response and keeps the history.
+    fn retune(&mut self, next: &Biquad) {
+        self.b0 = next.b0;
+        self.b1 = next.b1;
+        self.b2 = next.b2;
+        self.a1 = next.a1;
+        self.a2 = next.a2;
+    }
+
+    #[inline]
+    fn run(&mut self, x: f32) -> f32 {
+        let y =
+            self.b0 * x + self.b1 * self.x1 + self.b2 * self.x2 - self.a1 * self.y1
+                - self.a2 * self.y2;
+        self.x2 = self.x1;
+        self.x1 = x;
+        self.y2 = self.y1;
+        self.y1 = y;
+        y
+    }
+}
+
+// The band filters for one open device. Built per device rather than once,
+// because the output rate is whatever `audio::open` negotiated and differs
+// between tracks.
+struct Equalizer {
+    rate: u32,
+    // One chain per channel. The filters are stateful, and running both
+    // channels through the same state would fold them into each other.
+    chains: Vec<Vec<Biquad>>,
+    preamp: f32,
+    // Samples arrive interleaved, one at a time, so which channel the next
+    // one belongs to has to be remembered between calls.
+    phase: usize,
+    // False when the settings describe no change at all, which is the
+    // common case: it skips the filters entirely rather than running ten
+    // of them per sample to multiply by one.
+    active: bool,
+}
+
+impl Equalizer {
+    fn new(settings: EqSettings, rate: u32, channels: u16) -> Self {
+        let mut eq = Self {
+            rate: rate.max(1),
+            chains: vec![vec![Biquad::flat(); EQ_BANDS.len()]; channels.max(1) as usize],
+            preamp: 1.0,
+            phase: 0,
+            active: false,
+        };
+        eq.set(&settings);
+        eq
+    }
+
+    fn set(&mut self, settings: &EqSettings) {
+        self.active = settings.enabled && !settings.is_flat();
+        self.preamp = 10f32.powf(settings.preamp_db / 20.0);
+        for (i, &freq) in EQ_BANDS.iter().enumerate() {
+            // Two reasons to leave a section as a pass-through rather than
+            // give it coefficients. A band at 0 dB has coefficients that
+            // cancel in exact arithmetic but not in f32, so it would add a
+            // little rounding noise to a band nobody touched; `flat` is
+            // exactly transparent. And near Nyquist a peaking section
+            // degenerates — sin(w0) goes to zero, the poles land on the unit
+            // circle and it rings instead of filtering.
+            //
+            // Either way the section stays in the chain, so the sliders the
+            // UI shows are the same whatever the device gave us, and a band
+            // moved off zero already has the signal in its history rather
+            // than starting from rest. AAC+ radio decodes at 22050 Hz, where
+            // the top band has nowhere to sit.
+            let next = if settings.bands[i] == 0.0 || freq >= self.rate as f32 * 0.45 {
+                Biquad::flat()
+            } else {
+                Biquad::peaking(freq, EQ_Q, settings.bands[i], self.rate as f32)
+            };
+            for chain in &mut self.chains {
+                chain[i].retune(&next);
+            }
+        }
+    }
+
+    #[inline]
+    fn process(&mut self, s: f32) -> f32 {
+        let ch = self.phase;
+        self.phase += 1;
+        if self.phase >= self.chains.len() {
+            self.phase = 0;
+        }
+        if !self.active {
+            return s;
+        }
+        let mut v = s * self.preamp;
+        for b in &mut self.chains[ch] {
+            v = b.run(v);
+        }
+        v
+    }
+}
+
 // Pulls up to `buf.len()` samples from `source`, applies volume, and
 // returns how many it got. Fewer than `buf.len()` means the source ran
 // out: a track that ended, or a station that stopped sending.
 //
 // Both playback paths go through here so that whatever is done per sample
-// cannot end up applied to only one of them. Volume is all there is
-// today; an equaliser or a loudness gain belongs here too.
+// cannot end up applied to only one of them — a station and a library
+// track get the same equaliser, and a loudness gain would go here too.
 fn fill_samples(
     source: &mut Box<dyn Iterator<Item = f32>>,
     buf: &mut [i16],
     volume: u8,
+    eq: &mut Equalizer,
 ) -> usize {
     // Squared, so the fader's travel maps closer to perceived loudness
     // than a linear one would.
@@ -1547,6 +1775,11 @@ fn fill_samples(
     while n < buf.len() {
         match source.next() {
             Some(s) => {
+                // Volume after the equaliser, so how loud the player is set
+                // does not change what the curve does, and the clamp stays
+                // the last thing that happens. A boosted band at full volume
+                // is the combination that clips; the preamp is the answer.
+                let s = eq.process(s);
                 buf[n] = ((s * gain).clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
                 n += 1;
             }
@@ -1610,7 +1843,7 @@ enum TrackOutcome {
     Requeued,
 }
 
-fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
+fn spawn_player_thread(status: SharedStatus, eq: EqSettings) -> std_mpsc::Sender<PlayerCmd> {
     use rodio::Source;
 
     let (tx, rx) = std_mpsc::channel::<PlayerCmd>();
@@ -1621,6 +1854,9 @@ fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
         let mut current_index: usize = 0;
         let mut paused = false;
         let mut volume: u8 = 100;
+        // The settings; the filters themselves are built per open device,
+        // since the output rate is whatever that device agreed to.
+        let mut eq_settings = eq.sanitized();
         let mut repeat: u8 = 0;
         let mut shuffle = false;
         // A tuned-in station, played instead of the queue until it is stopped
@@ -1693,6 +1929,7 @@ fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
                         Box::new(decoded)
                     };
 
+                let mut eq = Equalizer::new(eq_settings.clone(), out_rate, out_channels);
                 let mut buf = [0i16; 4096];
                 let mut held = false;
                 let mut next_queue: Option<PlayerCmd> = None;
@@ -1727,6 +1964,14 @@ fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
                                 st.volume = volume;
                                 st.generation += 1;
                             }
+                            Ok(PlayerCmd::SetEq(next)) => {
+                                eq_settings = next.sanitized();
+                                // Retuned rather than rebuilt, so dragging a
+                                // slider does not restart the filters and
+                                // click once per message.
+                                eq.set(&eq_settings);
+                                set_eq(&status, &eq_settings);
+                            }
                             Ok(PlayerCmd::Stop) => break 'radio,
                             Ok(PlayerCmd::PlayRadio {
                                 name: n,
@@ -1751,7 +1996,7 @@ fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
                         std::thread::sleep(Duration::from_millis(20));
                         continue 'radio;
                     }
-                    let n = fill_samples(&mut source, &mut buf, volume);
+                    let n = fill_samples(&mut source, &mut buf, volume, &mut eq);
                     if n == 0 {
                         // Ended on its own, or went quiet past the stall
                         // deadline. Either way the listener is owed an
@@ -1854,6 +2099,12 @@ fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
                         volume = v.min(100);
                         let idx = if idle { None } else { Some(current_index) };
                         set_status(&status, &queue, idx, paused, volume, &info);
+                    }
+                    // Nothing is open, so there are no filters to retune:
+                    // the next device to open builds them from this.
+                    Ok(PlayerCmd::SetEq(next)) => {
+                        eq_settings = next.sanitized();
+                        set_eq(&status, &eq_settings);
                     }
                     Ok(PlayerCmd::SetRepeat(r)) => {
                         repeat = r.min(REPEAT_ALL);
@@ -1982,6 +2233,7 @@ fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
             }
             pending_seek_ms = 0;
 
+            let mut eq = Equalizer::new(eq_settings.clone(), out_rate, out_channels);
             let mut buf = [0i16; 4096];
             let mut writes_since_status = 0u32;
 
@@ -2043,6 +2295,11 @@ fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
                         Ok(PlayerCmd::SetVolume(v)) => {
                             volume = v.min(100);
                             set_status(&status, &queue, Some(current_index), paused, volume, &info);
+                        }
+                        Ok(PlayerCmd::SetEq(next)) => {
+                            eq_settings = next.sanitized();
+                            eq.set(&eq_settings);
+                            set_eq(&status, &eq_settings);
                         }
                         Ok(PlayerCmd::SetRepeat(r)) => {
                             repeat = r.min(REPEAT_ALL);
@@ -2133,7 +2390,7 @@ fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
                     continue 'track;
                 }
 
-                let n = fill_samples(&mut source, &mut buf, volume);
+                let n = fill_samples(&mut source, &mut buf, volume, &mut eq);
                 if n == 0 {
                     break 'track TrackOutcome::Ended;
                 }
@@ -2484,6 +2741,41 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   .qi .x { background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 18px; padding: 4px 8px; }
   .qi .x:hover { color: var(--accent-2); }
   .ib.on { color: var(--accent); }
+
+  /* Equalizer drawer */
+  #eqd {
+    position: fixed; top: 0; right: 0; bottom: 92px; width: 360px; max-width: 100%;
+    background: var(--panel); border-left: 1px solid #2a2a2e; z-index: 9;
+    transform: translateX(100%); transition: transform .2s ease;
+    display: flex; flex-direction: column;
+  }
+  #eqd.open { transform: none; }
+  #eqd header { position: static; background: none; padding: 16px 18px; justify-content: space-between; }
+  #eqd h2 { margin: 0; font-size: 16px; }
+  #eqd .body { overflow-y: auto; flex: 1; padding: 0 16px 16px; }
+  .eqtop { display: flex; align-items: center; gap: 12px; padding: 0 0 10px; }
+  .eqtop label { display: flex; align-items: center; gap: 6px; font-size: 13px; cursor: pointer; }
+  .eqtop .sp { flex: 1; }
+  /* The bands, as a row of vertical faders. Laid out as a grid so the
+     labels under them line up however many bands the daemon reports. */
+  .eqrow { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; gap: 2px; }
+  .eqb { display: flex; flex-direction: column; align-items: center; gap: 4px; }
+  .eqb .hz { font-size: 10px; color: var(--muted); }
+  .eqb .db { font-size: 10px; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .eqb.set .db { color: var(--accent); }
+  /* A vertical range input: writing-mode is how it is done now, the
+     appearance keyword is what older WebKit understands. Both are harmless
+     where the other applies. */
+  .eqb input[type=range] {
+    writing-mode: vertical-lr; direction: rtl;
+    -webkit-appearance: slider-vertical; appearance: slider-vertical;
+    width: 20px; height: 130px; padding: 0; margin: 0;
+  }
+  .eqpre { display: flex; align-items: center; gap: 10px; padding: 14px 0 0; font-size: 13px; }
+  .eqpre input[type=range] { flex: 1; }
+  .eqpre .db { color: var(--muted); font-variant-numeric: tabular-nums; min-width: 56px; text-align: right; }
+  .eqnote { font-size: 12px; color: var(--muted); line-height: 1.5; margin: 14px 0 0; }
+
   #toast {
     position: fixed; left: 50%; bottom: 110px; transform: translateX(-50%) translateY(20px);
     background: #3a1f1f; color: #ffd9d9; border: 1px solid #7a2e2e; border-radius: 8px;
@@ -2499,7 +2791,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     #crumbs > * { flex: none; }
     #crumbs::-webkit-scrollbar { display: none; }
     #np { grid-template-columns: 1fr; }
-    #qd { bottom: 150px; }
+    #qd, #eqd { bottom: 150px; }
     #np .center { min-width: 0; }
     #np .right { display: none; }
     .hero { flex-direction: column; align-items: flex-start; }
@@ -2524,6 +2816,26 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 <div id="qd">
   <header><h2>Up next</h2><button class="ib" onclick="toggleQueue()" title="Close"><svg viewBox="0 0 24 24"><path d="M18.3 5.7 12 12l6.3 6.3-1.4 1.4L10.6 13.4 4.3 19.7 2.9 18.3 9.2 12 2.9 5.7l1.4-1.4 6.3 6.3 6.3-6.3z"/></svg></button></header>
   <div class="list" id="qlist"></div>
+</div>
+
+<div id="eqd">
+  <header><h2>Equalizer</h2><button class="ib" onclick="toggleEq()" title="Close"><svg viewBox="0 0 24 24"><path d="M18.3 5.7 12 12l6.3 6.3-1.4 1.4L10.6 13.4 4.3 19.7 2.9 18.3 9.2 12 2.9 5.7l1.4-1.4 6.3 6.3 6.3-6.3z"/></svg></button></header>
+  <div class="body">
+    <div class="eqtop">
+      <label><input type="checkbox" id="eq-on"> On</label>
+      <span class="sp"></span>
+      <button class="mini" id="eq-flat">Flat</button>
+    </div>
+    <div class="eqrow" id="eq-bands"></div>
+    <div class="eqpre">
+      <span>Preamp</span>
+      <input type="range" id="eq-pre" min="-12" max="12" step="0.5" value="0">
+      <span class="db" id="eq-pre-db">0.0 dB</span>
+    </div>
+    <p class="eqnote">Boosting bands can clip, which sounds like crackle on
+      loud passages. Cut the preamp by about as much as the largest boost to
+      make room for it.</p>
+  </div>
 </div>
 
 <div id="np">
@@ -2555,6 +2867,9 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       <button class="ib" id="rp-btn" onclick="cycleRepeat()" title="Repeat">
         <svg id="ic-rp" viewBox="0 0 24 24"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg>
         <svg id="ic-rp1" viewBox="0 0 24 24" style="display:none"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4zm-5-6h-1.5l-2 1v1.5l1.5-.7V16h2v-5z"/></svg>
+      </button>
+      <button class="ib" id="eqbtn" onclick="toggleEq()" title="Equalizer">
+        <svg viewBox="0 0 24 24"><path d="M4 3h2v18H4zM10 3h2v18h-2zM16 3h2v18h-2zM2 7h6v3H2zM8 14h6v3H8zM14 10h6v3h-6z"/></svg>
       </button>
       <button class="ib" id="qbtn" onclick="toggleQueue()" title="Queue">
         <svg viewBox="0 0 24 24"><path d="M3 6h12v2H3zm0 5h12v2H3zm0 5h8v2H3zm14-6v6.3a2.5 2.5 0 1 0 2 2.45V12h3v-2h-5z"/></svg>
@@ -3347,6 +3662,89 @@ function syncLyrics() {
 
 // ---- queue drawer ----
 let queueOpen = false, lastQueueSig = "";
+// ---- equalizer ----
+// The daemon owns the band list: the page draws one fader per band the
+// status reports and only takes the labels from here, so a band added on
+// that side shows up as a number rather than not at all.
+const EQ_HZ = ["31", "62", "125", "250", "500", "1k", "2k", "4k", "8k", "16k"];
+let eqOpen = false, eqBands = -1, eqTimer = 0;
+
+function toggleEq() {
+  eqOpen = !eqOpen;
+  $("eqd").classList.toggle("open", eqOpen);
+  $("eqbtn").classList.toggle("on", eqOpen);
+  if (eqOpen) paintEq();
+}
+
+function buildEq(n) {
+  const box = $("eq-bands");
+  box.innerHTML = "";
+  for (let i = 0; i < n; i++) {
+    const b = el(`<div class="eqb">
+        <span class="db">0.0</span>
+        <input type="range" min="-12" max="12" step="0.5" value="0">
+        <span class="hz">${EQ_HZ[i] || i + 1}</span>
+      </div>`);
+    b.querySelector("input").oninput = eqSend;
+    box.appendChild(b);
+  }
+  eqBands = n;
+}
+
+const eqDb = v => ((+v > 0 ? "+" : "") + (+v).toFixed(1));
+
+function eqLabels() {
+  $("eq-pre-db").textContent = eqDb($("eq-pre").value) + " dB";
+  $("eq-bands").querySelectorAll(".eqb").forEach(b => {
+    const v = +b.querySelector("input").value;
+    b.querySelector(".db").textContent = eqDb(v);
+    b.classList.toggle("set", v !== 0);
+  });
+}
+
+// Sends the whole curve, at most ten times a second while a fader moves.
+// The daemon retunes its filters without restarting them, so an intermediate
+// value that never gets sent costs nothing — but a request and a settings
+// write per mousemove would. The timer reads the faders when it fires, so
+// wherever the fader was left is what the daemon ends up with.
+function eqSend() {
+  eqLabels();
+  if (eqTimer) return;
+  eqTimer = setTimeout(() => { eqTimer = 0; post("/api/eq", eqRead()); }, 100);
+}
+
+function eqRead() {
+  return {
+    enabled: $("eq-on").checked,
+    preamp_db: +$("eq-pre").value,
+    bands: [...$("eq-bands").querySelectorAll("input")].map(i => +i.value),
+  };
+}
+
+// Takes the daemon's version, except for a fader the user is holding:
+// activeElement is what tells them apart, the same way the volume slider
+// does it.
+function paintEq() {
+  if (!last || !last.eq) return;
+  const eq = last.eq;
+  if (eqBands !== eq.bands.length) buildEq(eq.bands.length);
+  $("eq-on").checked = eq.enabled;
+  if (document.activeElement !== $("eq-pre")) $("eq-pre").value = eq.preamp_db;
+  const faders = $("eq-bands").querySelectorAll("input");
+  eq.bands.forEach((g, i) => {
+    if (faders[i] && document.activeElement !== faders[i]) faders[i].value = g;
+  });
+  eqLabels();
+}
+
+$("eq-on").onchange = eqSend;
+$("eq-pre").oninput = eqSend;
+$("eq-flat").onclick = () => {
+  $("eq-pre").value = 0;
+  $("eq-bands").querySelectorAll("input").forEach(i => { i.value = 0; });
+  eqSend();
+};
+
 function toggleQueue() {
   queueOpen = !queueOpen;
   $("qd").classList.toggle("open", queueOpen);
@@ -3461,6 +3859,7 @@ async function poll() {
     }
     if (document.activeElement !== $("np-vol")) $("np-vol").value = s.volume;
     renderQueue();
+    if (eqOpen) paintEq();
   } catch (e) {}
 }
 
@@ -4681,15 +5080,15 @@ async fn radio_favorites_handler(State(state): State<AppState>) -> axum::respons
     Json(favs).into_response()
 }
 
-// Applies a change to the favorites and writes the file. The lock is held
+// Applies a change to the settings and writes the file. The lock is held
 // across the write so two requests cannot interleave and lose one of the two
 // changes; the file is a few KB, so this is microseconds, not a stall.
-fn edit_favorites(
+fn edit_settings(
     state: &AppState,
-    f: impl FnOnce(&mut Vec<Station>) -> Result<(), (StatusCode, String)>,
+    f: impl FnOnce(&mut Settings) -> Result<(), (StatusCode, String)>,
 ) -> axum::response::Response {
     let mut settings = state.settings.lock().unwrap();
-    if let Err((code, msg)) = f(&mut settings.radio_favorites) {
+    if let Err((code, msg)) = f(&mut settings) {
         return (code, msg).into_response();
     }
     if let Err(e) = save_settings(&settings) {
@@ -4712,7 +5111,8 @@ async fn radio_favorite_add_handler(
     if station.stationuuid.is_empty() {
         return (StatusCode::BAD_REQUEST, "station has no stationuuid").into_response();
     }
-    edit_favorites(&state, move |favs| {
+    edit_settings(&state, move |st| {
+        let favs = &mut st.radio_favorites;
         // Starring one that is already there refreshes the stored record and
         // moves it to the front, which is what re-adding is for: the url or
         // the logo may have changed since it was saved.
@@ -4728,6 +5128,25 @@ async fn radio_favorite_add_handler(
     })
 }
 
+// POST /api/eq — the whole equaliser as JSON, bands and all.
+//
+// One endpoint for all of it rather than one per band: a drag sends the
+// complete state, so a request that gets lost cannot leave the stored
+// settings describing a curve nobody asked for. The player is told before
+// the file is written, so the sound follows the slider even if the write
+// fails and the user is told about it.
+async fn eq_handler(
+    State(state): State<AppState>,
+    Json(eq): Json<EqSettings>,
+) -> axum::response::Response {
+    let eq = eq.sanitized();
+    let _ = state.player_tx.send(PlayerCmd::SetEq(eq.clone()));
+    edit_settings(&state, move |st| {
+        st.eq = eq;
+        Ok(())
+    })
+}
+
 // POST /api/radio/favorites/remove?uuid=
 async fn radio_favorite_remove_handler(
     State(state): State<AppState>,
@@ -4736,8 +5155,8 @@ async fn radio_favorite_remove_handler(
     let Some(uuid) = params.get("uuid").cloned() else {
         return (StatusCode::BAD_REQUEST, "missing uuid").into_response();
     };
-    edit_favorites(&state, move |favs| {
-        favs.retain(|f| f.stationuuid != uuid);
+    edit_settings(&state, move |st| {
+        st.radio_favorites.retain(|f| f.stationuuid != uuid);
         Ok(())
     })
 }
@@ -5609,12 +6028,18 @@ async fn main() -> anyhow::Result<()> {
 
     spawn_registration_task(client.clone(), cfg.clone());
 
+    // Loaded before the player starts, so the equaliser is already set when
+    // the first track opens a device rather than being corrected a moment
+    // later.
+    let settings = load_settings();
+
     let status: SharedStatus = Arc::new(Mutex::new(PlayerStatus {
         volume: 100,
         state: "stopped".into(),
+        eq: settings.eq.clone(),
         ..Default::default()
     }));
-    let player_tx = spawn_player_thread(status.clone());
+    let player_tx = spawn_player_thread(status.clone(), settings.eq.clone());
 
     let state = AppState {
         client,
@@ -5632,7 +6057,7 @@ async fn main() -> anyhow::Result<()> {
         icon_cache: Arc::new(Mutex::new(ThumbCache::with_budget(16 * 1024 * 1024))),
         listing_cache: Arc::new(Mutex::new(ListingCache::default())),
         queue_source: Arc::new(Mutex::new((cfg.server_url.clone(), cfg.token.clone()))),
-        settings: Arc::new(Mutex::new(load_settings())),
+        settings: Arc::new(Mutex::new(settings)),
     };
 
     spawn_timeline_reporter(&state);
@@ -5672,6 +6097,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/prev", post(prev_handler))
         .route("/api/seek", post(seek_handler))
         .route("/api/volume", post(volume_handler))
+        .route("/api/eq", post(eq_handler))
         .route("/api/skipto", post(skipto_handler))
         .route("/api/repeat", post(repeat_handler))
         .route("/api/shuffle", post(shuffle_handler))
@@ -5686,4 +6112,184 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod eq_tests {
+    //! The equaliser is the one part of the player whose correctness cannot
+    //! be read off the code: whether a band boosts what it should, by how
+    //! much, is a measurement. These drive signals through it and check the
+    //! answer, which needs no Plex server and no audio device.
+
+    use super::*;
+
+    fn settings(enabled: bool, preamp: f32, bands: Vec<f32>) -> EqSettings {
+        EqSettings { enabled, preamp_db: preamp, bands }.sanitized()
+    }
+
+    // Drives a sine through one channel and reports the gain in dB, after
+    // discarding the filter's start-up transient.
+    fn gain_db_at(eq_settings: &EqSettings, freq: f32, rate: u32) -> f32 {
+        let mut eq = Equalizer::new(eq_settings.clone(), rate, 1);
+        let n = rate as usize * 2;
+        let skip = rate as usize / 2;
+        let mut sum_in = 0.0f64;
+        let mut sum_out = 0.0f64;
+        for i in 0..n {
+            let t = i as f32 / rate as f32;
+            let x = (2.0 * std::f32::consts::PI * freq * t).sin();
+            let y = eq.process(x);
+            if i >= skip {
+                sum_in += (x as f64) * (x as f64);
+                sum_out += (y as f64) * (y as f64);
+            }
+        }
+        20.0 * (sum_out / sum_in).sqrt().log10() as f32
+    }
+
+    #[test]
+    fn each_band_boosts_its_own_centre_frequency() {
+        for (i, &f) in EQ_BANDS.iter().enumerate() {
+            let mut bands = vec![0.0; EQ_BANDS.len()];
+            bands[i] = 6.0;
+            let got = gain_db_at(&settings(true, 0.0, bands), f, 44100);
+            assert!(
+                (got - 6.0).abs() < 0.6,
+                "band {i} ({f} Hz): wanted +6 dB, got {got:.2} dB"
+            );
+        }
+    }
+
+    #[test]
+    fn a_cut_is_a_cut_and_a_distant_band_is_untouched() {
+        let mut bands = vec![0.0; EQ_BANDS.len()];
+        bands[5] = -9.0; // 1 kHz
+        let st = settings(true, 0.0, bands);
+        let at_1k = gain_db_at(&st, 1000.0, 44100);
+        assert!((at_1k + 9.0).abs() < 0.6, "1 kHz: got {at_1k:.2} dB");
+        // Three octaves away the band should barely be felt.
+        let at_125 = gain_db_at(&st, 125.0, 44100);
+        assert!(at_125.abs() < 1.0, "125 Hz: got {at_125:.2} dB");
+    }
+
+    #[test]
+    fn preamp_attenuates_everything_evenly() {
+        let st = settings(true, -6.0, vec![0.0; EQ_BANDS.len()]);
+        for f in [60.0, 400.0, 3000.0, 12000.0] {
+            let got = gain_db_at(&st, f, 44100);
+            assert!((got + 6.0).abs() < 0.2, "{f} Hz: got {got:.2} dB");
+        }
+    }
+
+    #[test]
+    fn flat_and_disabled_pass_samples_through_untouched() {
+        let cases = [
+            settings(true, 0.0, vec![0.0; EQ_BANDS.len()]),
+            settings(false, -6.0, vec![9.0; EQ_BANDS.len()]),
+        ];
+        for st in cases {
+            let mut eq = Equalizer::new(st.clone(), 44100, 2);
+            for i in 0..10_000 {
+                let x = ((i as f32) / 997.0).sin();
+                assert_eq!(eq.process(x).to_bits(), x.to_bits(), "{st:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn bands_above_what_the_rate_can_carry_are_left_flat() {
+        // 22050 Hz is what an AAC+ station decodes to. Nyquist is 11025, so
+        // the 16 kHz band has nowhere to sit.
+        let mut bands = vec![0.0; EQ_BANDS.len()];
+        bands[9] = 12.0;
+        let st = settings(true, 0.0, bands);
+        let mut eq = Equalizer::new(st, 22050, 1);
+        for i in 0..5_000 {
+            let x = ((i as f32) / 31.0).sin();
+            assert_eq!(eq.process(x).to_bits(), x.to_bits());
+        }
+    }
+
+    #[test]
+    fn the_channels_do_not_bleed_into_each_other() {
+        let mut bands = vec![0.0; EQ_BANDS.len()];
+        bands[5] = 12.0;
+        let mut eq = Equalizer::new(settings(true, 0.0, bands), 44100, 2);
+        // Left gets a signal, right gets silence. Right must stay silent.
+        let mut right_peak = 0.0f32;
+        for i in 0..20_000 {
+            let t = i as f32 / 44100.0;
+            eq.process((2.0 * std::f32::consts::PI * 1000.0 * t).sin());
+            right_peak = right_peak.max(eq.process(0.0).abs());
+        }
+        assert_eq!(right_peak, 0.0, "signal crossed channels");
+    }
+
+    #[test]
+    fn an_extreme_curve_stays_finite_and_bounded() {
+        let st = settings(true, 0.0, vec![EQ_MAX_DB; EQ_BANDS.len()]);
+        for rate in [22050u32, 32000, 44100, 48000, 96000] {
+            let mut eq = Equalizer::new(st.clone(), rate, 2);
+            let mut peak = 0.0f32;
+            for i in 0..200_000 {
+                // Full-scale square wave: the worst case for ringing.
+                let x = if (i / 37) % 2 == 0 { 1.0 } else { -1.0 };
+                let y = eq.process(x);
+                assert!(y.is_finite(), "rate {rate} went non-finite at {i}");
+                peak = peak.max(y.abs());
+            }
+            // Ten bands at +12 dB is 4x per band in the worst alignment; a
+            // runaway filter would be orders of magnitude past this.
+            assert!(peak < 32.0, "rate {rate} peaked at {peak}");
+        }
+    }
+
+    #[test]
+    fn garbage_settings_are_made_safe() {
+        let st = settings(true, f32::NAN, vec![f32::NAN, 1e30, -1e30, 3.0]);
+        assert_eq!(st.bands.len(), EQ_BANDS.len());
+        assert_eq!(st.preamp_db, 0.0);
+        assert_eq!(st.bands[0], 0.0);
+        assert_eq!(st.bands[1], EQ_MAX_DB);
+        assert_eq!(st.bands[2], -EQ_MAX_DB);
+        assert_eq!(st.bands[3], 3.0);
+        // Too many bands is truncated, not rejected.
+        let long = settings(true, 0.0, vec![1.0; 40]);
+        assert_eq!(long.bands.len(), EQ_BANDS.len());
+
+        let mut eq = Equalizer::new(st, 44100, 2);
+        for i in 0..10_000 {
+            assert!(eq.process(((i as f32) / 13.0).sin()).is_finite());
+        }
+    }
+
+    #[test]
+    fn retuning_mid_stream_does_not_jump() {
+        // Dragging a slider replaces coefficients between samples. The
+        // output either side of that must stay continuous.
+        let mut eq = Equalizer::new(
+            settings(true, 0.0, vec![0.0; EQ_BANDS.len()]),
+            44100,
+            1,
+        );
+        let mut prev = 0.0f32;
+        let mut worst_step = 0.0f32;
+        for i in 0..44_100 {
+            let t = i as f32 / 44100.0;
+            let y = eq.process((2.0 * std::f32::consts::PI * 200.0 * t).sin());
+            if i > 100 {
+                worst_step = worst_step.max((y - prev).abs());
+            }
+            prev = y;
+            if i % 441 == 0 {
+                let g = (i / 441) as f32 * 0.25;
+                let mut bands = vec![0.0; EQ_BANDS.len()];
+                bands[3] = g.min(EQ_MAX_DB);
+                eq.set(&settings(true, 0.0, bands));
+            }
+        }
+        // A 200 Hz sine at 44.1 kHz steps ~0.028 per sample; a filter reset
+        // would show a step of order 1.
+        assert!(worst_step < 0.2, "worst step {worst_step}");
+    }
 }

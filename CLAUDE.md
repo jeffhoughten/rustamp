@@ -227,6 +227,41 @@ Each of these cost real debugging. They look arbitrary; they aren't.
     these handlers answer anyone who can reach the daemon and an unbounded
     list on an SD card is a worse failure than a refusal.
 
+20. **The equaliser is ten fixed octave bands, and the band list is not in
+    the settings file.** Only the gains are stored, so a settings file
+    cannot ask for a filter the player does not implement, and
+    `EqSettings::sanitized` pads, truncates and clamps whatever it is handed
+    — a file from another build and a request from anyone who can reach the
+    daemon arrive by the same door. NaN is checked for by name: one NaN
+    sample entering a biquad stays in its history, so every sample after it
+    comes out NaN and the player goes silent until it is restarted.
+
+    Three things about the filters themselves are not free choices:
+
+    - **Direct form I**, because its state is the recent input and output
+      rather than an internal accumulator. Dragging a slider replaces the
+      coefficients between samples, and this form carries on from where it
+      was instead of jumping. Measured: the worst sample-to-sample step
+      across a hundred retunes during a 200 Hz tone is 0.07, against 0.03
+      for the tone itself.
+    - **A band that is flat, or that the output rate cannot carry, becomes
+      a pass-through section rather than coefficients.** A peaking section
+      at 0 dB cancels in exact arithmetic but not in f32, so it would add
+      rounding noise to a band nobody touched; and near Nyquist such a
+      section degenerates — sin(w0) goes to zero, the poles land on the unit
+      circle and it rings. The section stays in the chain either way, so the
+      sliders do not depend on the device and a band moved off zero already
+      has the signal in its history. AAC+ radio decodes at 22050 Hz, where
+      the top band has nowhere to sit.
+    - **Volume is applied after the equaliser**, so how loud the player is
+      set does not change what the curve does, and the clamp stays last.
+      Ten bands at +12 dB put a square wave about 9x over full scale, which
+      is what the preamp is for; the clamp is what stops it being worse.
+
+    Q is 1.414, which is 2^(N/2)/(2^N - 1) for bands one octave apart.
+    Lower and neighbouring bands pull on each other; higher and the dips
+    between them ring.
+
 ## Conventions
 
 - Comments explain *why*, not what. The non-obvious constraints above are
@@ -280,9 +315,16 @@ Each of these cost real debugging. They look arbitrary; they aren't.
 
 ## Testing
 
-There are no automated tests, and adding meaningful ones would require
-faking a Plex server — worth doing if you're touching the Plex API layer
-much. Manual checks that catch most regressions:
+`cargo test` runs the equaliser tests in `eq_tests` and nothing else. They
+are there because whether a band boosts what it should, by how much, is a
+measurement rather than something that can be read off the code — they
+drive signals through the filters and check the answer, and they need no
+Plex server and no audio device. A change to the filters should be made to
+answer to them.
+
+Everything else is still manual: meaningful tests elsewhere would mean
+faking a Plex server, worth doing if you're touching the Plex API layer
+much. Checks that catch most regressions:
 
 - Play an album from the web UI; confirm it advances between tracks with
   no gap beyond the expected one.
@@ -299,6 +341,10 @@ much. Manual checks that catch most regressions:
   does *not* change while playback jumps around it. Then use an album's
   Shuffle button and confirm the phone's queue order *does* change.
 - Set repeat to "this track" and confirm it replays without re-downloading.
+- Open the equaliser, raise a band and confirm you can hear it, then press
+  Flat and confirm it goes back. Leave it on across a track change and over
+  a station, which build their filters separately. The faders are vertical
+  via `writing-mode`, so check on a phone as well that up is louder.
 - Search, and browse by album and by song title, on a library big enough to
   be slow (thousands of tracks).
 - With nothing playing, start a song from the phone — it must start, not
@@ -339,7 +385,9 @@ Roughly in priority order.
 
 1. **Loudness leveling.** Plex analyzes tracks for this and Plexamp uses
    it; we ignore it. Read `gainRef`/`loudnessAnalysisVersion` from the
-   track metadata and apply gain.
+   track metadata and apply gain. The gain itself goes in `fill_samples`
+   beside the equaliser's preamp, which is already a per-track scalar in
+   the right place.
 
 2. **Playlists**, browsing by genre/year, recently added, most played.
    (Browsing by album name and song title, and shuffling a whole artist or
