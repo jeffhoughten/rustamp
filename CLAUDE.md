@@ -257,6 +257,11 @@ Each of these cost real debugging. They look arbitrary; they aren't.
   `{e:#}` too. Without the chain, a refused connection arrives as "error
   sending request for url (...)" — which reads as a bug in our request
   rather than a server that moved.
+- Anything applied per sample belongs in `fill_samples`, which both the
+  queue and the radio loop call. They each had their own copy of it, which
+  meant volume existed twice; an equaliser or a loudness gain written into
+  one loop and not the other would make a station and a library track
+  sound different, with nothing to catch it.
 - The player thread owns all playback state and is driven by `PlayerCmd`
   over a channel; web handlers never touch it directly. Status flows back
   through `SharedStatus`.

@@ -1527,6 +1527,35 @@ fn make_decoder(
     Ok(rodio::Decoder::new(std::io::Cursor::new(bytes.clone()))?)
 }
 
+// Pulls up to `buf.len()` samples from `source`, applies volume, and
+// returns how many it got. Fewer than `buf.len()` means the source ran
+// out: a track that ended, or a station that stopped sending.
+//
+// Both playback paths go through here so that whatever is done per sample
+// cannot end up applied to only one of them. Volume is all there is
+// today; an equaliser or a loudness gain belongs here too.
+fn fill_samples(
+    source: &mut Box<dyn Iterator<Item = f32>>,
+    buf: &mut [i16],
+    volume: u8,
+) -> usize {
+    // Squared, so the fader's travel maps closer to perceived loudness
+    // than a linear one would.
+    let v = volume as f32 / 100.0;
+    let gain = v * v;
+    let mut n = 0;
+    while n < buf.len() {
+        match source.next() {
+            Some(s) => {
+                buf[n] = ((s * gain).clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                n += 1;
+            }
+            None => break,
+        }
+    }
+    n
+}
+
 // Stops output immediately, then rewinds the decoder to the last frame
 // that was actually heard (ALSA reports how much was still queued), so
 // resuming picks up exactly where the listener left off.
@@ -1722,20 +1751,7 @@ fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
                         std::thread::sleep(Duration::from_millis(20));
                         continue 'radio;
                     }
-                    let gain = {
-                        let v = volume as f32 / 100.0;
-                        v * v
-                    };
-                    let mut n = 0;
-                    while n < buf.len() {
-                        match source.next() {
-                            Some(sample) => {
-                                buf[n] = ((sample * gain).clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                                n += 1;
-                            }
-                            None => break,
-                        }
-                    }
+                    let n = fill_samples(&mut source, &mut buf, volume);
                     if n == 0 {
                         // Ended on its own, or went quiet past the stall
                         // deadline. Either way the listener is owed an
@@ -2117,20 +2133,7 @@ fn spawn_player_thread(status: SharedStatus) -> std_mpsc::Sender<PlayerCmd> {
                     continue 'track;
                 }
 
-                let gain = {
-                    let v = volume as f32 / 100.0;
-                    v * v
-                };
-                let mut n = 0;
-                while n < buf.len() {
-                    match source.next() {
-                        Some(s) => {
-                            buf[n] = ((s * gain).clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
-                            n += 1;
-                        }
-                        None => break,
-                    }
-                }
+                let n = fill_samples(&mut source, &mut buf, volume);
                 if n == 0 {
                     break 'track TrackOutcome::Ended;
                 }
