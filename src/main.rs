@@ -1,4 +1,5 @@
 mod audio;
+mod gdm;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -394,6 +395,49 @@ async fn register_device(client: &reqwest::Client, cfg: &Config) -> anyhow::Resu
 
     println!("Registered '{}' at http://{}:{}", cfg.player_name, ip, LISTEN_PORT);
     Ok(())
+}
+
+// The configured server did not answer. Ask the LAN where it went: a DHCP
+// lease that moved is by far the most common reason, and GDM answers with the
+// address it moved to.
+//
+// At most one candidate is adopted, and only for this run. With several Plex
+// servers on the LAN there is no way to tell from here which one this player
+// is claimed against — the machine identifier to compare against lives on the
+// server we cannot reach — and quietly pointing someone's player at the wrong
+// library is worse than saying nothing. Nothing is written to config.json
+// either: that file is the claim flow's (decision 18).
+async fn recover_server(client: &reqwest::Client, cfg: &Config) -> Option<String> {
+    let found = gdm::discover_servers(Duration::from_secs(2)).await;
+    let candidates: Vec<String> = found
+        .iter()
+        .map(|s| s.url())
+        .filter(|u| *u != cfg.server_url)
+        .collect();
+    match candidates.len() {
+        0 => None,
+        1 => {
+            let url = candidates.into_iter().next()?;
+            // Found is not the same as usable. Without this check a server
+            // that answers GDM but rejects our token would be announced as a
+            // recovery and then fail exactly as before, one step further from
+            // the real reason.
+            match fetch_sections(client, &url, &cfg.token).await {
+                Ok(_) => Some(url),
+                Err(e) => {
+                    eprintln!("  GDM found a server at {url}, but it cannot be read either: {e:#}");
+                    None
+                }
+            }
+        }
+        _ => {
+            eprintln!("  GDM found more than one Plex server on the LAN, so none was adopted:");
+            for s in &found {
+                eprintln!("    {} — {} (Plex {})", s.name, s.url(), s.version);
+            }
+            None
+        }
+    }
 }
 
 fn spawn_registration_task(client: reqwest::Client, cfg: Config) {
@@ -6542,6 +6586,42 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
+    // /identity needs no token, so reaching the server says nothing about
+    // whether we may read it. Ask for something that does require the token:
+    // if it is stale, every browse and every thumbnail will fail while
+    // playback the phone starts keeps working on the phone's own token, and
+    // the symptom reads as a broken web UI rather than a dead credential.
+    //
+    // This runs before anything else talks to the server, because the
+    // recovery below can change which server that is.
+    let mut cfg = cfg;
+    if let Err(e) = fetch_sections(&client, &cfg.server_url, &cfg.token).await {
+        eprintln!("cannot read the library from {}: {e:#}", cfg.server_url);
+        match recover_server(&client, &cfg).await {
+            Some(found) => {
+                // Stderr only, and deliberately. The web UI's notices are for
+                // things that happen while someone is watching -- it adopts a
+                // message that was already in the status when the page opened
+                // without showing it -- and this one is always over before a
+                // page can exist. The symptom it would explain is a library
+                // that does not load, which recovering has just fixed.
+                eprintln!("The Plex server has moved to {found}; using it for this run.");
+                eprintln!(
+                    "  Nothing has been written: put it in \"server_url\" in {:?} to make it stick.",
+                    config_path()?
+                );
+                cfg.server_url = found;
+            }
+            None => {
+                eprintln!(
+                    "  Browsing and artwork in the web UI will be empty until this is fixed, while playback the phone starts keeps working on the address the phone supplies.
+  If the connection was refused, the server has most likely moved: correct \"server_url\" in {:?}. If it was rejected, clear \"token\" there and restart to claim again.",
+                    config_path()?
+                );
+            }
+        }
+    }
+
     let server_machine_id = match fetch_server_machine_id(&client, &cfg.server_url, &cfg.token).await
     {
         Ok(id) => id,
@@ -6551,21 +6631,14 @@ async fn main() -> anyhow::Result<()> {
         }
     };
 
-    // /identity needs no token, so reaching the server says nothing about
-    // whether we may read it. Ask for something that does require the token:
-    // if it is stale, every browse and every thumbnail will fail while
-    // playback the phone starts keeps working on the phone's own token, and
-    // the symptom reads as a broken web UI rather than a dead credential.
-    if let Err(e) = fetch_sections(&client, &cfg.server_url, &cfg.token).await {
-        eprintln!("cannot read the library from {}: {e:#}", cfg.server_url);
-        eprintln!(
-            "  Browsing and artwork in the web UI will be empty until this is fixed, while playback the phone starts keeps working on the address the phone supplies.
-  If the connection was refused, the server has most likely moved: correct \"server_url\" in {:?}. If it was rejected, clear \"token\" there and restart to claim again.",
-            config_path()?
-        );
-    }
-
     spawn_registration_task(client.clone(), cfg.clone());
+
+    // Answering GDM is what puts this player in a Plex server's client list,
+    // and so in Home Assistant. See src/gdm.rs.
+    gdm::spawn_responder(gdm::Player {
+        name: cfg.player_name.clone(),
+        resource_identifier: client_identifier().to_string(),
+    });
 
     // Loaded before the player starts, so the equaliser is already set when
     // the first track opens a device rather than being corrected a moment

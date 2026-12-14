@@ -389,6 +389,68 @@ Each of these cost real debugging. They look arbitrary; they aren't.
       CSS box, so the `ResizeObserver` that redraws on a resize does not
       feed back on itself.
 
+24. **GDM is how a Plex server learns a player exists, and registering with
+    plex.tv is not.** Measured, because the two look interchangeable from
+    the outside: with this daemon running and freshly registered, PMS
+    1.43.6's `/clients` listed only the one other player on the LAN. Adding
+    the GDM responder put it there within ten seconds.
+
+    That list is also what Home Assistant's Plex integration builds its
+    `media_player` entities from, so this is what makes the player reach
+    Home Assistant at all.
+
+    The roadmap called this "UDP broadcast on 32410-32414", which is three
+    jobs in one range. What a live Plexamp 4.50.20 and PMS 1.43.6 actually
+    do with the same `M-SEARCH * HTTP/1.0` probe:
+
+    - **32412** is answered by players, with `Content-Type:
+      plex/media-player`.
+    - **32410 and 32414** are answered by servers, with
+      `Content-Type: plex/media-server`. Both, with the same body.
+    - **32413** answers nothing.
+
+    The reply mirrors Plexamp's field set, order and omissions. It carries
+    no `Host` and no `Updated-At` even though the *server* reply has both,
+    and it ends on a single CRLF where the server's ends on a blank line.
+    PMS accepted the blank-line version too when that was tried, so the
+    reason to send what a real player sends is every controller that was
+    not tried. The product, version and capability strings come from the
+    crate root rather than being repeated in `gdm.rs`: a controller that
+    finds us by GDM and then talks Companion must be told the same things
+    both ways.
+
+    It answers unicast probes as well as broadcast ones. Plexamp answers
+    only broadcast — there is no way to tell from outside whether that is
+    its own behaviour or the firewall on the machine it was running on, and
+    answering both costs nothing.
+
+    The same probe sent the other way recovers a server whose DHCP lease
+    moved, which was a gotcha below and is now handled. Three limits on it,
+    each deliberate:
+
+    - **It adopts a server only for the run, and never writes
+      `config.json`.** That file is the claim flow's (decision 18).
+    - **Only when exactly one candidate answers.** The machine identifier
+      that would say which server this player is claimed against lives on
+      the server that cannot be reached, so with several on the LAN there
+      is nothing to match on, and pointing a player at the wrong library
+      beats nothing at all only if you never do it.
+    - **Only when the token works there.** Found is not usable; without the
+      check, a server that answers GDM and rejects the token is announced
+      as a recovery and then fails exactly as before, one step further from
+      the real reason.
+
+    The probe goes to 255.255.255.255 *and* to a /24 broadcast derived from
+    the local address. The limited broadcast is the correct one and is what
+    a Pi uses, but it was measured not to work from a Windows machine with
+    virtual adapters, where it leaves by an interface that never reaches the
+    LAN while the subnet broadcast was answered at once. Reading a real
+    netmask needs a crate; /24 is the assumption, and sending both is why it
+    is a safe one.
+
+    Nothing here is on the player thread or in a request path: it is one
+    task on a UDP socket.
+
 ## Conventions
 
 - Comments explain *why*, not what. The non-obvious constraints above are
@@ -443,7 +505,8 @@ Each of these cost real debugging. They look arbitrary; they aren't.
 ## Testing
 
 `cargo test` runs the equaliser tests in `eq_tests`, the meter tests in
-`meter_tests`, and nothing else. Both are there for the same reason:
+`meter_tests`, and the GDM tests in `gdm_tests`. The first two are there
+for the same reason:
 whether a band boosts what it should, or what the meter reads for a given
 signal, is a measurement rather than something that can be read off the
 code. They drive signals through the real code and check the answer —
@@ -451,6 +514,14 @@ code. They drive signals through the real code and check the answer —
 the volume law and the clip count are covered along with the ballistics —
 and they need no Plex server and no audio device. A change to the filters
 or to the meter should be made to answer to them.
+
+`gdm_tests` is there for a different reason: the reply it checks was copied
+from a capture of a live Plexamp, and that capture is not repeatable on
+demand — the machine it came from has to be running the app. The tests pin
+the field set, the omissions and the terminator so a later edit has to be a
+decision rather than a typo, and they also cover the parse going the other
+way, where a player reply must not be mistaken for a server. No network and
+no audio device: it is all string building.
 
 Everything else is still manual: meaningful tests elsewhere would mean
 faking a Plex server, worth doing if you're touching the Plex API layer
@@ -492,6 +563,29 @@ much. Checks that catch most regressions:
   overlaps the transport bar (regression test for `--np-h`).
 - Search, and browse by album and by song title, on a library big enough to
   be slow (thousands of tracks).
+
+- Confirm the player answers GDM and that the server notices:
+
+      python - <<'EOF'
+      import socket
+      s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+      s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1); s.settimeout(2.5)
+      s.sendto(b"M-SEARCH * HTTP/1.0\r\n\r\n", ("<subnet>.255", 32412))
+      while True:
+          try: print(s.recvfrom(4096))
+          except socket.timeout: break
+      EOF
+
+  then `curl -H "X-Plex-Token: ..." http://PMS:32400/clients` must list it
+  within about ten seconds, beside any other player on the LAN. In Home
+  Assistant, press `button.scan_clients` and confirm a `media_player` entity
+  appears — HA only keeps entities for clients that are actively streaming,
+  so start something first. Stop the daemon and confirm it drops out again.
+- Point `server_url` at an address with nothing on it and start up. It must
+  report the failure, find the real server by GDM, say it is using it for
+  this run, and then browse normally — with `config.json` unchanged. Then do
+  it again with the token cleared and confirm it does *not* claim to have
+  recovered.
 - With nothing playing, start a song from the phone — it must start, not
   report "Can't start playback" (regression test for decision 13). Then add
   a track from the phone and confirm it joins the queue instead of
@@ -550,15 +644,12 @@ Roughly in priority order.
 3. **Persist state across restarts** so the player resumes where it left
    off.
 
-4. **GDM discovery** (UDP broadcast on 32410-32414) so the player is
-   findable on the LAN without going through plex.tv.
-
-5. **Companion pubsub websocket.** We're poll-only, which is why
+4. **Companion pubsub websocket.** We're poll-only, which is why
    `pubsub-player` is deliberately absent from `PROTOCOL_CAPABILITIES` —
    advertising it without implementing it makes controllers relay commands
    we'd drop.
 
-6. **Hardware volume** via the ALSA mixer instead of software gain.
+5. **Hardware volume** via the ALSA mixer instead of software gain.
 
 ### Considered and deliberately deferred
 
@@ -635,8 +726,10 @@ Not planned: video, photos, Tidal, speaker groups.
   usually because its DHCP lease moved it. Phone-started playback survives
   that, because it streams from the address the *controller* supplies
   (`state.queue_source`), so the symptom looks like a broken front end. The
-  startup probe says which it is, and a GDM broadcast on UDP 32414 answers
-  with the server's current address.
+  startup probe says which it is, and now also asks the LAN by GDM and
+  carries on against the address it finds — so the symptom to expect is one
+  line on stderr rather than an empty library. It does not write the new
+  address down; see decision 24 for why.
 - Roughly one station favicon in six is a dead link, a 403, or an HTML error
   page served with an image URL (6 of 36 in radio-browser's top 40). That is
   normal, not a bug in the proxy: the UI falls back to a placeholder tile.
