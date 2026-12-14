@@ -215,9 +215,20 @@ Each of these cost real debugging. They look arbitrary; they aren't.
     radio-browser is a third party that goes down, rate-limits and drops
     entries, and a favorites list that cannot be drawn or played without it
     would not be worth much. The stored record is also what gets played:
-    `radio_play_handler` already re-resolves by uuid and falls back to the
-    url it was handed, so a favorite keeps working both when the station
-    moves and when radio-browser cannot be reached.
+    `radio_play_handler` re-resolves by uuid and falls back to the url it
+    was handed, so a favorite keeps working both when the station moves and
+    when radio-browser cannot be reached.
+
+    There are **two** ways that lookup fails to produce a url, and the
+    fallback has to cover both. It can answer with an empty one, and it can
+    not answer at all — a retired uuid 404s, and a host that is down or
+    rate-limiting gives nothing. Only the first was handled for a while,
+    which is the shape that does not show up in testing: it needs
+    radio-browser to be *working* to be reached. The one that happens in
+    the field is the second, and it was returning 502 on a favorite whose
+    url was sitting in the request. So the lookup is a listen report that
+    also offers a url, not a gate on playing. It fails for real only when
+    there is no stored url either.
 
     `/api/radio/favorites/add` takes the record in the request body rather
     than re-fetching it by uuid, so starring a station costs no round trip
@@ -502,7 +513,16 @@ much. Checks that catch most regressions:
   favorites view and confirm the row goes. Clicking a star must not start
   the station playing.
 - Play a station from the favorites list: a stored record has to be enough
-  to play from, with no lookup.
+  to play from, with no lookup. Then check the failing half of that, which
+  no amount of ordinary use will reach — post a uuid radio-browser will
+  not resolve together with a real stream url, and confirm it plays rather
+  than returning 502:
+
+      curl -X POST 'http://PLAYER:32500/api/radio/play\
+        ?uuid=00000000-dead-4000-beef-000000000000&name=Stale\
+        &url=https%3A%2F%2Fexample.com%2Fstream'
+
+  Without the url it must still fail, with the reason on stderr.
 - Poll the timeline by hand both ways and confirm the gate holds:
   `curl 'http://PLAYER:32500/player/timeline/poll?commandID=1'` must say
   `state="stopped"` with no `<Track>` while a station plays, and the same

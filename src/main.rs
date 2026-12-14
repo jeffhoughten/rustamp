@@ -3502,7 +3502,10 @@ async function sectionRadio() {
       li.onclick = () => post("/api/radio/play?uuid=" + encodeURIComponent(st.stationuuid)
         + "&name=" + encodeURIComponent(st.name)
         + "&favicon=" + encodeURIComponent(st.favicon || "")
-        + "&url=" + encodeURIComponent(st.url_resolved || ""));
+        // Sent so the daemon can play this without radio-browser answering.
+        // url_resolved is the one with playlists and redirects already
+        // followed, but the API leaves it empty for some entries.
+        + "&url=" + encodeURIComponent(st.url_resolved || st.url || ""));
 
       const star = el(`<button class="fav">&#9733;</button>`);
       const paintStar = () => {
@@ -5803,10 +5806,16 @@ async fn radio_icon_handler(
         .into_response()
 }
 
-// POST /api/radio/play?uuid=&name=&favicon=
+// POST /api/radio/play?uuid=&name=&favicon=&url=
 //
 // /json/url/{uuid} both registers the listen the API asks clients to report
-// and hands back the stream URL, so one call does both jobs.
+// and hands back the stream URL, so one call does both jobs. The caller sends
+// the URL it already holds as well, and neither job is one this will refuse to
+// play over: a stored favorite has to be playable with radio-browser down, or
+// storing the whole record (decision 19) buys nothing. Both ways the lookup
+// can fail to produce a URL are handled, which is the bit that is easy to get
+// half right -- it can answer with an empty url, and it can not answer at all.
+// A lookup that fails costs the listen report and nothing else.
 async fn radio_play_handler(
     State(state): State<AppState>,
     axum::extract::Query(params): axum::extract::Query<Params>,
@@ -5814,17 +5823,18 @@ async fn radio_play_handler(
     let Some(uuid) = params.get("uuid") else {
         return (StatusCode::BAD_REQUEST, "missing uuid").into_response();
     };
-    let click: RadioClick =
-        match radio_get(&state.client, &format!("/json/url/{}", urlencoding::encode(uuid))).await {
-            Ok(v) => v,
-            Err(e) => return err_response(e),
-        };
-    // Fall back to the URL the browser already had if the click response has
-    // none, so a reporting hiccup does not stop playback.
-    let url = if click.url.is_empty() {
-        params.get("url").cloned().unwrap_or_default()
-    } else {
-        click.url
+    let stored = params.get("url").cloned().unwrap_or_default();
+    let lookup = format!("/json/url/{}", urlencoding::encode(uuid));
+    let url = match radio_get::<RadioClick>(&state.client, &lookup).await {
+        Ok(c) if !c.url.is_empty() => c.url,
+        Ok(_) => stored,
+        Err(e) if !stored.is_empty() => {
+            // Said once here because the next thing to go wrong is the stored
+            // URL being stale too, and then its reason is two steps back.
+            eprintln!("radio: lookup of {uuid} failed, playing the stored url: {e:#}");
+            stored
+        }
+        Err(e) => return err_response(e),
     };
     if url.is_empty() {
         return (StatusCode::BAD_GATEWAY, "no stream url for that station").into_response();
