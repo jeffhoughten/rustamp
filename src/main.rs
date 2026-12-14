@@ -3548,7 +3548,6 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         <svg viewBox="0 0 24 24"><path d="M3 6h12v2H3zm0 5h12v2H3zm0 5h8v2H3zm14-6v6.3a2.5 2.5 0 1 0 2 2.45V12h3v-2h-5z"/></svg>
       </button>
     </div>
-    </div>
     <div class="prog">
       <span id="np-pos">0:00</span>
       <div class="bar" id="np-bar" onclick="seekClick(event)"><div class="fill" id="np-fill"></div></div>
