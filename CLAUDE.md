@@ -515,6 +515,15 @@ Each of these cost real debugging. They look arbitrary; they aren't.
     derived from the Plex client identifier rather than being random: a fresh
     one on every start would add another player to MA's list each time.
 
+    **`HELO` has nowhere to put a name, so the server asks for one.** A
+    `setd` carrying a single zero byte means "what are you called?", and the
+    answer is a `SETD` with the name NUL-terminated under id 0. Ignore the
+    question and Music Assistant falls back to the `ModelName` capability,
+    which is the same string in every copy of this program — so two of them
+    on one network are two identically named players with nothing to tell
+    them apart. Checked against `aioslimproto`: the fallback order is the
+    `SETD` name, then `ModelName`, then `<device type>: <mac>`.
+
 26. **A SlimProto track must not lose bytes, and must not lose position.**
     Two places where it needs the opposite of what radio needs, for the same
     underlying reason: a station is infinite and a track is not.

@@ -182,6 +182,30 @@ pub fn encode_stat(
     p
 }
 
+/// The player's name, in answer to the server asking for it.
+///
+/// There is nowhere to put a name in `HELO`, so a server that wants one
+/// asks: `setd` with a single zero byte means "what are you called?". Answer
+/// it and the player is listed by its own name; ignore it and the server
+/// falls back to the `ModelName` capability, which is the same string for
+/// every copy of this program — so a household with two of them gets two
+/// identically named players and no way to tell which is which.
+///
+/// NUL-terminated, as a real player sends it: the server splits on the first
+/// NUL and would otherwise keep whatever followed in the frame.
+pub fn encode_setd_name(name: &str) -> Vec<u8> {
+    let mut p = Vec::with_capacity(name.len() + 2);
+    p.push(0);
+    p.extend_from_slice(name.as_bytes());
+    p.push(0);
+    p
+}
+
+/// Which setting the server is asking about, if this `setd` is a question.
+pub fn setd_id(payload: &[u8]) -> Option<u8> {
+    payload.first().copied()
+}
+
 // ---------- strm ----------
 
 #[derive(Debug, Clone, PartialEq)]
@@ -339,6 +363,9 @@ const HIGH_WATER: usize = 1024 * 1024;
 
 pub struct Settings {
     pub enabled: bool,
+    /// What to call this player on the server. Sent in answer to `setd`,
+    /// not in `HELO` — see `encode_setd_name`.
+    pub name: String,
     /// `host` or `host:port`. Set to skip discovery, which is what to do when
     /// the server is on another subnet and broadcast will not reach it.
     pub server: Option<String>,
@@ -504,6 +531,14 @@ async fn serve(
 
     // The writer task ends on its own when `out_tx` and its clones drop,
     // which is when this function returns.
+    let conn = Conn {
+        settings,
+        control_ip,
+        stat: &stat,
+        link: &link,
+        out_tx: &out_tx,
+        player_tx,
+    };
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let mut playing: Option<std::sync::Arc<RadioStream>> = None;
@@ -521,13 +556,9 @@ async fn serve(
         while let Some((opcode, payload, used)) = frame_from_server(&buf) {
             buf.drain(..used);
             handle(
+                &conn,
                 &opcode,
                 &payload,
-                control_ip,
-                &stat,
-                &link,
-                &out_tx,
-                player_tx,
                 &mut playing,
                 jiffies(),
                 &mut unknown,
@@ -536,19 +567,28 @@ async fn serve(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// What every frame on one connection needs: the things that do not change
+/// for its lifetime. Grouped rather than passed one by one, because the
+/// argument list had already outgrown what anyone can read at a call site.
+struct Conn<'a> {
+    settings: &'a Settings,
+    control_ip: Ipv4Addr,
+    stat: &'a std::sync::Arc<SlimStat>,
+    link: &'a std::sync::Arc<Link>,
+    out_tx: &'a tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    player_tx: &'a std::sync::mpsc::Sender<PlayerCmd>,
+}
+
 fn handle(
+    c: &Conn,
     opcode: &[u8; 4],
     payload: &[u8],
-    control_ip: Ipv4Addr,
-    stat: &std::sync::Arc<SlimStat>,
-    link: &std::sync::Arc<Link>,
-    out_tx: &tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
-    player_tx: &std::sync::mpsc::Sender<PlayerCmd>,
     playing: &mut Option<std::sync::Arc<RadioStream>>,
     jiffies: u32,
     unknown: &mut std::collections::HashSet<[u8; 4]>,
 ) {
+    let (control_ip, stat, link) = (c.control_ip, c.stat, c.link);
+    let (out_tx, player_tx) = (c.out_tx, c.player_tx);
     let stop_fetch = |playing: &mut Option<std::sync::Arc<RadioStream>>| {
         if let Some(s) = playing.take() {
             s.cancel.store(true, Ordering::SeqCst);
@@ -639,10 +679,22 @@ fn handle(
                 let _ = player_tx.send(PlayerCmd::Slim(SlimCmd::Volume(v)));
             }
         }
-        // Known and deliberately ignored: output enable, firmware settings,
-        // the server version string, and the display and visualiser feeds
-        // for a screen this player does not have.
-        b"aude" | b"setd" | b"vers" | b"grfe" | b"grfb" | b"visu" | b"ledc" => {}
+        b"setd" => match setd_id(payload) {
+            // "What are you called?" -- the only way a name reaches the
+            // server, since HELO has nowhere to put one.
+            Some(0) if payload.len() == 1 => {
+                let _ = out_tx.send(frame_to_server(
+                    b"SETD",
+                    &encode_setd_name(&c.settings.name),
+                ));
+            }
+            // A name being *set* on us, or the display geometry of a screen
+            // this player does not have.
+            _ => {}
+        },
+        // Known and deliberately ignored: output enable, the server version
+        // string, and the display and visualiser feeds.
+        b"aude" | b"vers" | b"grfe" | b"grfb" | b"visu" | b"ledc" => {}
         b"serv" => {
             eprintln!("slimproto: the server asked us to move to another one; not implemented");
         }
@@ -928,6 +980,23 @@ mod slim_tests {
         p.extend_from_slice(&(65536u32 * 3).to_be_bytes());
         p.extend_from_slice(&(65536u32 * 3).to_be_bytes());
         assert_eq!(parse_audg(&p), Some(100));
+    }
+
+    // Without this the server falls back to ModelName, which is the same
+    // string in every copy of this program.
+    #[test]
+    fn the_name_answer_is_nul_terminated_under_id_zero() {
+        let p = encode_setd_name("Kitchen Pi");
+        assert_eq!(p[0], 0, "setting id 0 is the player name");
+        assert_eq!(&p[1..p.len() - 1], b"Kitchen Pi");
+        assert_eq!(*p.last().unwrap(), 0, "the server splits on the first NUL");
+    }
+
+    #[test]
+    fn only_a_bare_setd_zero_is_a_question() {
+        assert_eq!(setd_id(&[0]), Some(0));
+        assert_eq!(setd_id(&[0xFE, 0, 0]), Some(0xFE), "display geometry, not a name");
+        assert_eq!(setd_id(&[]), None);
     }
 
     #[test]

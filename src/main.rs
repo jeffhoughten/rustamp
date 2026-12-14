@@ -7083,6 +7083,7 @@ async fn main() -> anyhow::Result<()> {
     slim::spawn(
         slim::Settings {
             enabled: settings.slim_enabled,
+            name: cfg.player_name.clone(),
             server: settings.slim_server.clone(),
             mac: slim::mac_from_identifier(client_identifier()),
         },
