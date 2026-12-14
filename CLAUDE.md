@@ -7,14 +7,16 @@ Context for working on RustAmp. Read this before changing anything.
 A headless Plex music player: a Rust daemon that plays audio on the machine
 it runs on, serves a web UI for control, and implements enough of the Plex
 Companion protocol to appear as a playback target in the Plex/Plexamp phone
-apps. Targets Raspberry Pi (32- and 64-bit), Linux x86-64, Windows
+apps. It also answers Plex's GDM discovery, so Plex servers and Home
+Assistant list it, and speaks SlimProto, so Music Assistant can drive it. Targets Raspberry Pi (32- and 64-bit), Linux x86-64, Windows
 (x64/ARM64) and macOS.
 
 Everything currently works: claim-code auth, library browsing (by artist,
 album or song title), search, queue playback with prefetch, transport
 controls, queue editing, shuffle and repeat, playback reporting to the
 server, transcode fallback for codecs Symphonia can't decode, two-way
-sync with the phone app, and internet radio from radio-browser.info.
+sync with the phone app, internet radio from radio-browser.info, and
+playback driven by Music Assistant.
 
 ## Layout
 
@@ -22,6 +24,10 @@ sync with the phone app, and internet radio from radio-browser.info.
   player thread, web server, and the front end as one `INDEX_HTML` string
   constant.
 - `src/audio.rs` — output backends behind the `AudioOut` trait.
+- `src/gdm.rs` — Plex's GDM discovery, both directions.
+- `src/slim.rs` — SlimProto, for Music Assistant.
+- `tools/lms_stub.py` — a stand-in SlimProto server, for testing `slim.rs`
+  without Music Assistant running.
 
 `main.rs` is large and the embedded HTML/CSS/JS makes it larger. Splitting
 it into modules (`plex`, `player`, `web`, `companion`) and moving the front
@@ -451,6 +457,122 @@ Each of these cost real debugging. They look arbitrary; they aren't.
     Nothing here is on the player thread or in a request path: it is one
     task on a UDP socket.
 
+25. **Music Assistant is reached by SlimProto, not by being a Plex player.**
+    Measured, because it looks as though Plex support ought to be enough:
+    Music Assistant has no Plex *player* provider at all — Plex there is a
+    music source, and its "Plex Connect" plugin runs the other way, putting
+    MA's own players into Plexamp. Routing through Home Assistant does not
+    work either: MA's "Home Assistant Media Players" provider hands a player
+    a stream URL, and HA's Plex `play_media` takes Plex library identifiers.
+    So decision 24 does nothing for MA, and this is what does.
+
+    It is radio with someone else steering. The server sends a `strm` command
+    carrying a literal HTTP request; we fetch that URL and play the body,
+    reporting progress in `STAT`. `RadioStream`, `RadioReader` and
+    `fill_samples` are reused unchanged, which is why the equaliser, the
+    volume law, the clamp and the output meter all work here without a line
+    of their own.
+
+    The authority for what goes on the wire is Music Assistant's own
+    `aioslimproto`, read for facts and never copied — the rule this repo
+    applies to `reference/*.js`. Lyrion's published reference is the
+    starting point and warns of itself: "this documentation is not in sync
+    with actual byte length in multiple places". Where they disagree, what
+    MA does wins, because MA is who we are talking to.
+
+    Five things on the wire are not free choices, and all five fail in ways
+    that do not look like what they are:
+
+    - **The two directions frame differently.** Player to server is
+      `opcode(4) length(4)` with the length counting the *payload*; server to
+      player is `length(2) opcode(4)` with the length counting the *opcode as
+      well*. Both halves look like "length and opcode". Read the server's
+      length as payload-only and every frame after the first lands four bytes
+      off, which presents as the server sending garbage rather than as a
+      framing bug. `an_unknown_opcode_is_skipped_by_its_length` is the test
+      that pins it.
+    - **`HELO`'s capability text starts at byte 36**, and the 36 bytes before
+      it are never read by anything. Shorten them and the server reads the
+      capabilities from the middle of the padding.
+    - **`STAT` is the event code and then 47 bytes**, not the 53 the reference
+      describes. MA slices the first 47 and never looks at the trailing error
+      code, so it is not sent; one byte short and it either throws or reads
+      every field shifted.
+    - **`DeviceID` is 12, "squeezeplay"**, which is what squeezelite reports.
+      It is not cosmetic: MA picks a volume curve and a sync deadband from
+      it, and an id it does not know becomes "unknown device".
+    - **The audio address comes from the `strm` packet, not from the control
+      connection.** MA resolves the media host itself and sends the address
+      in the packet; a zero there means "the machine you are talking to",
+      which is what Lyrion sends and MA does not.
+
+    `CanHTTPS` is deliberately **absent** from the capability string. With it,
+    MA hands over https URLs as they are; without it, MA rewrites them to
+    http — which is what we want, because its stream server's certificate is
+    not one we have any way to check.
+
+    The MAC in `HELO` is the player's *identity* to the server, so it is
+    derived from the Plex client identifier rather than being random: a fresh
+    one on every start would add another player to MA's list each time.
+
+26. **A SlimProto track must not lose bytes, and must not lose position.**
+    Two places where it needs the opposite of what radio needs, for the same
+    underlying reason: a station is infinite and a track is not.
+
+    - **The buffer does not drop its oldest audio.** Radio must (decision
+      16); a hole punched into the middle of a FLAC is corruption rather than
+      a gap. `RadioStream` carries the policy as a flag instead of there
+      being a second copy of it, for the reason `fill_samples` is shared: a
+      fix made to one copy and not the other is a bug nothing catches. With
+      dropping off, staying inside the cap is the *downloader's* job — it
+      waits rather than reads when the buffer is full. It cannot be the
+      buffer's, because `push` is called from async code and blocking it
+      would stall the runtime.
+    - **Pause does not discard the device buffer.** This is the third variant
+      of decision 4 and the only one that discards nothing. A station
+      discards to rejoin live; the queue discards and rewinds the decoder;
+      a stream can do neither, so discarding here would silently skip
+      whatever was in the device. Letting it drain costs a quarter second of
+      late pause and loses nothing — measured: paused at 6842 ms, resumed at
+      6882 ms, the 40 ms being the buffer finishing. The underrun that
+      follows is recovered by the next write, which already retries its own
+      buffer.
+
+    Two reporting details that look like noise and are not:
+
+    - **`buffer_fullness` is written by the player as well as the
+      downloader.** A short track finishes downloading in one go, and then
+      nothing else would ever revise the value — the server would go on being
+      told the buffer is full while the player drains it, which is backwards
+      for a number it may be pacing itself by.
+    - **`elapsed_ms` is frames written *minus* what the device still holds**,
+      so it is what has been heard rather than what has been handed over.
+      That is also what makes a local pause legible to the server: the number
+      stops advancing, and its progress bar follows instead of drifting.
+
+    The acknowledgements to `strm p` and `strm u` are sent when the command
+    *arrives*, not when the audio stops — the difference is the device
+    buffer, and the server uses them only to follow its own state.
+
+27. **SlimProto is a third mode, and unlike radio it reaches no Plex
+    timeline at all.** `PlayerStatus::slim`, with `state` left `stopped`,
+    for exactly the reason a station is kept apart (decision 15): a timeline
+    claiming to play with no `playQueueID` makes Plex controllers stop the
+    player (decision 2).
+
+    Where a station does get through to a controller as inline metadata
+    (decision 17), this does not, because there is nothing to send: SlimProto
+    carries the track name to a player as *pixels* for a display, and this
+    player has no display. Reporting playback we cannot describe would spend
+    decision 2's blast radius for a blank screen.
+
+    `SlimCmd` is its own command rather than reusing `Pause`/`Resume`/`Stop`:
+    Music Assistant has no idea the Plex queue exists and will happily send a
+    pause while the queue is what is playing, which a shared command would
+    act on. The web UI's own transport *is* wired through to this mode,
+    which is coherent rather than sloppy — pausing locally freezes
+    `elapsed_ms`, so the server's view follows.
+
 ## Conventions
 
 - Comments explain *why*, not what. The non-obvious constraints above are
@@ -505,8 +627,9 @@ Each of these cost real debugging. They look arbitrary; they aren't.
 ## Testing
 
 `cargo test` runs the equaliser tests in `eq_tests`, the meter tests in
-`meter_tests`, and the GDM tests in `gdm_tests`. The first two are there
-for the same reason:
+`meter_tests`, the GDM tests in `gdm_tests`, the SlimProto tests in
+`slim_tests` and `slim_runtime_tests`, and `settings_tests`. The first two
+are there for the same reason:
 whether a band boosts what it should, or what the meter reads for a given
 signal, is a measurement rather than something that can be read off the
 code. They drive signals through the real code and check the answer —
@@ -514,6 +637,18 @@ code. They drive signals through the real code and check the answer —
 the volume law and the clip count are covered along with the ballistics —
 and they need no Plex server and no audio device. A change to the filters
 or to the meter should be made to answer to them.
+
+`slim_tests` is there for a third reason: it is a binary protocol whose
+published reference is wrong about field lengths by its own admission, so
+the lengths and offsets are the thing most likely to be broken by an edit
+that looks harmless. The framing asymmetry in decision 25 is the one to
+watch — `an_unknown_opcode_is_skipped_by_its_length` fails loudly where a
+four-byte error would otherwise present as the server talking nonsense.
+
+`settings_tests` compares `Settings::default()` against an empty JSON
+object. A derived `Default` gives `false` where a field's serde default is
+`true`, and then "no settings file" and "an empty settings file" behave
+differently — which nobody would find until a Pi wrote `{}`.
 
 `gdm_tests` is there for a different reason: the reply it checks was copied
 from a capture of a live Plexamp, and that capture is not repeatable on
@@ -563,6 +698,46 @@ much. Checks that catch most regressions:
   overlaps the transport bar (regression test for `--np-h`).
 - Search, and browse by album and by song title, on a library big enough to
   be slow (thousands of tracks).
+
+- Exercise SlimProto without Music Assistant, using `tools/lms_stub.py`.
+  It is a stand-in for MA's server — UDP discovery, the control connection
+  and an HTTP server with the audio — following what `aioslimproto` does on
+  the wire. It takes an audio file and a script:
+
+      python tools/lms_stub.py some.mp3 full      # start, status, pause, unpause, volume, stop
+      python tools/lms_stub.py short.mp3 toend    # let the track finish: the STMu path
+      python tools/lms_stub.py big.mp3 full       # over the high-water mark: backpressure
+
+  Then start the daemon and read the stub's log. What to look for, in order:
+  a `HELO` with `dev_id=12` and the capability string, `STMc` on the start,
+  a `RESP` carrying the stream's own headers, `STMs` when audio begins,
+  `elapsed` advancing in real time on the heartbeats, and `STMf`/`STMu` at
+  the end. The two that have been wrong and would not be noticed by ear:
+
+  - `elapsed` must **not** go backwards over a pause. It froze at 6882 ms
+    across a four-second pause and resumed from there (decision 26).
+  - `STMu` must carry the position the track ended at, not 0. Zeroing it in
+    the player's clean-up raced the event, so the server was told a track it
+    had just played ended at the start.
+
+  With the big file, `buf` must stay at or below the high-water mark and
+  `rx` must climb in steps rather than arriving in one go: that is the
+  downloader waiting on the player, which is the only thing keeping a whole
+  album out of memory.
+
+- With Music Assistant itself: Settings -> Providers -> + Add Provider ->
+  Squeezelite, then confirm RustAmp appears as a player. Play something and
+  check its transport and volume slider. Open RustAmp's own now playing view
+  during that playback — the meter must move, which is the cheap proof it
+  went through `fill_samples` and not a second copy of the loop. Then
+  confirm a `media_player` entity for it in Home Assistant through the Music
+  Assistant integration, which is the second, cleaner route to the same
+  entity that decision 24 reaches by Plex.
+- With Music Assistant playing, poll the timeline:
+  `curl 'http://PLAYER:32500/player/timeline/poll?commandID=1&includeMetadata=1'`
+  must still say `state="stopped"` with no `<Track>` (decision 27 — unlike a
+  station, this reports nothing to a controller). Then open the phone app's
+  browse view and confirm the player keeps going.
 
 - Confirm the player answers GDM and that the server notices:
 
@@ -669,6 +844,12 @@ Roughly in priority order.
   read in the player thread plus a new starvation path, and it would cost
   the pre-playback truncation retry in decision 6. Revisit if the daemon
   ever runs somewhere with much slower networking.
+
+- **DLNA/UPnP renderer.** It would add Home Assistant's native `dlna_dmr`
+  and any UPnP controller, and it is the one route that needs no
+  cooperation from either end. Deferred because Music Assistant's own docs
+  call DLNA its weakest path and say to prefer another protocol where one
+  exists — and decisions 25-27 are that protocol.
 
 Not planned: video, photos, Tidal, speaker groups.
 

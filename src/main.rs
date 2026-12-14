@@ -1,5 +1,6 @@
 mod audio;
 mod gdm;
+mod slim;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -172,7 +173,7 @@ impl EqSettings {
 //
 // Every field defaults, so a file written by an older build loads here and a
 // file written by this one still loads after a rollback.
-#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 struct Settings {
     // Whole station records, not just ids. radio-browser is a third party
     // that goes down, rate-limits and drops entries, and a favorites list
@@ -184,6 +185,35 @@ struct Settings {
     radio_favorites: Vec<Station>,
     #[serde(default)]
     eq: EqSettings,
+    // Whether to look for a Music Assistant (or Lyrion) server and offer
+    // ourselves to it as a player. On, because the point of implementing it
+    // was to be found without being configured, and the cost of nobody
+    // running one is a broadcast that backs off to one a minute.
+    #[serde(default = "on_by_default")]
+    slim_enabled: bool,
+    // `host` or `host:port`, which skips discovery. For a server a broadcast
+    // cannot reach, which means one on another subnet.
+    #[serde(default)]
+    slim_server: Option<String>,
+}
+
+fn on_by_default() -> bool {
+    true
+}
+
+// Hand-written rather than derived, because a derived `Default` would give
+// `false` for a field whose serde default is `true` -- and then "no settings
+// file" and "an empty settings file" would mean different things. The test
+// below is what keeps the two in step as fields are added.
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            radio_favorites: Vec::new(),
+            eq: EqSettings::default(),
+            slim_enabled: on_by_default(),
+            slim_server: None,
+        }
+    }
 }
 
 // Not a limit anyone should reach by using the app; it is there because
@@ -1137,6 +1167,36 @@ struct RadioStream {
     done: std::sync::atomic::AtomicBool,
     // Raised to ask the downloader to stop, when playback moves on.
     cancel: std::sync::atomic::AtomicBool,
+    // Whether a full buffer throws away its oldest audio.
+    //
+    // A station must (decision 16): it never ends, so something has to give
+    // and a gap is the least bad thing. A SlimProto track must not — it is
+    // finite, and a hole punched in the middle of a FLAC is corruption, not
+    // a gap. The two paths share this buffer rather than having one each,
+    // for the reason `fill_samples` is shared: a fix made to one copy and
+    // not the other is a bug nothing catches.
+    //
+    // With this off, staying inside the cap is the *downloader's* job --
+    // see `slim::fetch_stream`, which waits rather than reads when the
+    // buffer is full. Nothing here can apply backpressure, because `push`
+    // is called from async code and blocking it would stall the runtime.
+    drop_oldest: bool,
+}
+
+impl RadioStream {
+    fn radio() -> Self {
+        Self {
+            drop_oldest: true,
+            ..Default::default()
+        }
+    }
+
+    fn track() -> Self {
+        Self {
+            drop_oldest: false,
+            ..Default::default()
+        }
+    }
 }
 
 impl RadioStream {
@@ -1144,10 +1204,12 @@ impl RadioStream {
         let mut buf = self.audio.lock().unwrap();
         // Drop the oldest audio rather than block the downloader: falling
         // behind means the listener hears a gap, not that the socket stalls.
-        let overflow = (buf.len() + bytes.len()).saturating_sub(STREAM_CAP);
-        if overflow > 0 {
-            let drop = overflow.min(buf.len());
-            buf.drain(..drop);
+        if self.drop_oldest {
+            let overflow = (buf.len() + bytes.len()).saturating_sub(STREAM_CAP);
+            if overflow > 0 {
+                let drop = overflow.min(buf.len());
+                buf.drain(..drop);
+            }
         }
         buf.extend(bytes.iter().copied());
         self.cv.notify_all();
@@ -1372,6 +1434,20 @@ struct QueueInfo {
     play_queue_version: Option<u64>,
 }
 
+// Kept apart from the generic transport commands rather than reusing them.
+// Music Assistant can send a pause while the Plex queue is what is actually
+// playing — it has no idea the queue exists — and a shared `Pause` would stop
+// that instead of being ignored.
+enum SlimCmd {
+    Play {
+        stream: Arc<RadioStream>,
+        link: Arc<slim::Link>,
+    },
+    Pause,
+    Resume,
+    Stop,
+}
+
 enum PlayerCmd {
     PlayQueue {
         serial: u64,
@@ -1402,6 +1478,8 @@ enum PlayerCmd {
     // The player holds its own copy of each track, so a rating set from the
     // UI has to be reflected there or the next status poll undoes it.
     SetRating(String, f32),
+    // Everything Music Assistant asks for, over SlimProto.
+    Slim(SlimCmd),
     // Switches to an internet radio stream. The queue is left alone; radio is
     // a separate mode, not a queue entry.
     PlayRadio {
@@ -1432,6 +1510,20 @@ struct TrackInfo {
     play_queue_item_id: Option<u64>,
     duration_ms: u64,
     thumb: Option<String>,
+}
+
+// Set while Music Assistant is driving, and apart from `state` and the queue
+// for exactly the reason a station is (decision 15): there is no Plex play
+// queue behind it, and a timeline claiming to play without one is what makes
+// Plex controllers stop the player (decision 2).
+//
+// Unlike a station this does *not* reach a Plex timeline at all, not even as
+// inline metadata (decision 17). SlimProto carries no title for us to put
+// there — the server sends the track name as pixels for a display this
+// player does not have — so there would be nothing to show.
+#[derive(Clone, Serialize, Default)]
+struct SlimNow {
+    paused: bool,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -1471,6 +1563,8 @@ struct PlayerStatus {
     // claiming to play with no playQueueID is what makes controllers stop the
     // player (decision 2). So Plex sees us idle and this drives the web UI.
     radio: Option<RadioNow>,
+    // Set while Music Assistant is playing through us. See SlimNow.
+    slim: Option<SlimNow>,
     // A one-off message for the web UI to show. The player thread finds some
     // failures that no HTTP handler can report, because the request that
     // started the work has long since returned 200 - a station that will not
@@ -1559,6 +1653,23 @@ fn set_eq(status: &SharedStatus, eq: &EqSettings) {
 fn set_repeat(status: &SharedStatus, repeat: u8) {
     let mut s = status.lock().unwrap();
     s.repeat = repeat;
+    s.generation += 1;
+}
+
+fn set_slim(status: &SharedStatus, now: Option<SlimNow>) {
+    let mut s = status.lock().unwrap();
+    if now.is_some() {
+        s.notice = None;
+    }
+    s.slim = now;
+    s.generation += 1;
+}
+
+fn set_slim_paused(status: &SharedStatus, paused: bool) {
+    let mut s = status.lock().unwrap();
+    if let Some(sl) = s.slim.as_mut() {
+        sl.paused = paused;
+    }
     s.generation += 1;
 }
 
@@ -2118,6 +2229,9 @@ fn spawn_player_thread(
         // A tuned-in station, played instead of the queue until it is stopped
         // or something starts queue playback again.
         let mut radio: Option<(String, String, Arc<RadioStream>)> = None;
+        // A track Music Assistant has told us to play. Its own mode, like
+        // radio: no Plex queue stands behind it.
+        let mut slim: Option<(Arc<RadioStream>, Arc<slim::Link>)> = None;
         // Indices already played this shuffle pass, so every track gets a turn
         // before any repeats. Reset whenever the queue itself changes.
         let mut played: std::collections::HashSet<usize> = Default::default();
@@ -2230,6 +2344,13 @@ fn spawn_player_thread(
                                 set_eq(&status, &eq_settings);
                             }
                             Ok(PlayerCmd::Stop) => break 'radio,
+                            Ok(PlayerCmd::Slim(SlimCmd::Play {
+                                stream: st,
+                                link: lk,
+                            })) => {
+                                slim = Some((st, lk));
+                                break 'radio;
+                            }
                             Ok(PlayerCmd::PlayRadio {
                                 name: n,
                                 favicon: f,
@@ -2269,6 +2390,222 @@ fn spawn_player_thread(
                 out.discard();
                 stream.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
                 set_radio(&status, None);
+                if let Some(PlayerCmd::PlayQueue {
+                    serial,
+                    tracks,
+                    start_index,
+                    start_offset_ms,
+                    info: new_info,
+                    paused: start_paused,
+                }) = next_queue
+                {
+                    queue = tracks;
+                    info = new_info;
+                    current_index = start_index;
+                    pending_seek_ms = start_offset_ms;
+                    paused = start_paused;
+                    played.clear();
+                    set_serial(&status, serial);
+                    set_status(&status, &queue, Some(current_index), paused, volume, &info);
+                }
+                continue;
+            }
+
+            // ---- Music Assistant, over SlimProto ----
+            //
+            // The same shape as the radio branch above, and for the same
+            // reason: the audio arrives over HTTP into a buffer someone else
+            // is filling. What differs is who decides when it starts and
+            // stops, and that this one has an end.
+            if let Some((stream, link)) = slim.take() {
+                set_slim(&status, Some(SlimNow { paused: false }));
+                let began = std::time::Instant::now();
+                while stream.buffered() < STREAM_PREBUFFER
+                    && !stream.done.load(std::sync::atomic::Ordering::SeqCst)
+                    && began.elapsed() < STREAM_STALL
+                {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+
+                let reader = RadioReader {
+                    stream: stream.clone(),
+                    pos: 0,
+                };
+                let decoded = match rodio::Decoder::new(reader) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        // The capability list says what we can take, so this
+                        // is the server ignoring it or a transcode going
+                        // wrong. Telling it keeps it from waiting for a
+                        // track that is never going to start.
+                        link.event(b"STMn");
+                        set_notice(
+                            &status,
+                            format!("Music Assistant sent audio this player can't decode ({e})"),
+                        );
+                        stream.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                        set_slim(&status, None);
+                        continue;
+                    }
+                };
+                let (src_rate, src_channels) = (decoded.sample_rate(), decoded.channels());
+                let (mut out, out_rate, out_channels) = match audio::open(src_rate, src_channels) {
+                    Ok(o) => o,
+                    Err(e) => {
+                        link.event(b"STMn");
+                        set_notice(&status, format!("Can't play: no audio output ({e})"));
+                        stream.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                        set_slim(&status, None);
+                        continue;
+                    }
+                };
+                let mut source: Box<dyn Iterator<Item = f32>> =
+                    if out_rate != src_rate || out_channels != src_channels {
+                        Box::new(rodio::source::UniformSourceIterator::new(
+                            decoded,
+                            out_channels,
+                            out_rate,
+                        ))
+                    } else {
+                        Box::new(decoded)
+                    };
+
+                let mut eq = Equalizer::new(eq_settings.clone(), out_rate, out_channels);
+                let mut meter = Meter::new(levels.clone(), out_rate, out_channels);
+                let mut buf = [0i16; 4096];
+                let mut held = false;
+                let mut started = false;
+                let mut frames_out: u64 = 0;
+                let mut ended = false;
+                let mut next_queue: Option<PlayerCmd> = None;
+                'slim: loop {
+                    loop {
+                        match rx.try_recv() {
+                            Ok(PlayerCmd::Slim(SlimCmd::Pause) | PlayerCmd::Pause) if !held => {
+                                held = true;
+                                // Deliberately no `discard()`, which is what
+                                // both other paths do. A station discards to
+                                // rejoin live (decision 16) and the queue
+                                // discards and rewinds the decoder to keep
+                                // the controls quick (decision 4) — but a
+                                // stream cannot be rewound, so discarding
+                                // here would silently drop whatever was in
+                                // the device. Letting it drain costs a
+                                // quarter second of late pause and loses
+                                // nothing. The underrun that follows is
+                                // recovered by the next write, which retries
+                                // its buffer.
+                                set_slim_paused(&status, true);
+                            }
+                            Ok(PlayerCmd::Slim(SlimCmd::Resume) | PlayerCmd::Resume) if held => {
+                                held = false;
+                                set_slim_paused(&status, false);
+                            }
+                            Ok(PlayerCmd::PlayPause) => {
+                                held = !held;
+                                set_slim_paused(&status, held);
+                            }
+                            Ok(PlayerCmd::Slim(SlimCmd::Stop)) => break 'slim,
+                            Ok(PlayerCmd::Slim(SlimCmd::Play {
+                                stream: st,
+                                link: lk,
+                            })) => {
+                                slim = Some((st, lk));
+                                break 'slim;
+                            }
+                            Ok(PlayerCmd::SetVolume(v)) => {
+                                volume = v.min(100);
+                                let mut st = status.lock().unwrap();
+                                st.volume = volume;
+                                st.generation += 1;
+                            }
+                            Ok(PlayerCmd::SetEq(next)) => {
+                                eq_settings = next.sanitized();
+                                eq.set(&eq_settings);
+                                set_eq(&status, &eq_settings);
+                            }
+                            // Anything started here wins: someone at the web
+                            // UI or the phone has asked for something else.
+                            Ok(PlayerCmd::Stop) => break 'slim,
+                            Ok(PlayerCmd::PlayRadio {
+                                name: n,
+                                favicon: f,
+                                stream: st,
+                            }) => {
+                                radio = Some((n, f, st));
+                                break 'slim;
+                            }
+                            Ok(cmd @ PlayerCmd::PlayQueue { .. }) => {
+                                next_queue = Some(cmd);
+                                break 'slim;
+                            }
+                            Ok(_) => {}
+                            Err(std_mpsc::TryRecvError::Empty) => break,
+                            Err(std_mpsc::TryRecvError::Disconnected) => break 'slim,
+                        }
+                    }
+                    if held {
+                        std::thread::sleep(Duration::from_millis(20));
+                        continue 'slim;
+                    }
+                    let n = fill_samples(&mut source, &mut buf, volume, &mut eq, &mut meter);
+                    if n == 0 {
+                        ended = true;
+                        break 'slim;
+                    }
+                    if let Err(e) = out.write(&buf[..n]) {
+                        eprintln!("audio write error: {e}");
+                        break 'slim;
+                    }
+                    if !started {
+                        started = true;
+                        link.event(b"STMs");
+                    }
+                    frames_out += (n / out_channels.max(1) as usize) as u64;
+                    // What has actually been heard, not what has been handed
+                    // over: the difference is the device buffer, and the
+                    // server draws a progress bar with this.
+                    let heard = frames_out.saturating_sub(out.queued_frames());
+                    link.stat
+                        .elapsed_ms
+                        .store(heard * 1000 / out_rate.max(1) as u64, Ordering::Relaxed);
+                    link.stat
+                        .output_fullness
+                        .store(out.queued_frames() as u32, Ordering::Relaxed);
+                    // Also reported here, not only by the downloader. A short
+                    // track finishes downloading in one go, and then nothing
+                    // else would ever revise this -- the server would go on
+                    // being told the buffer is full while the player drains
+                    // it, which is exactly backwards for a value it may be
+                    // pacing itself by.
+                    link.stat
+                        .buffer_fullness
+                        .store(stream.buffered() as u32, Ordering::Relaxed);
+                    link.stat.playing.store(true, Ordering::Relaxed);
+                }
+                if ended {
+                    // Let the last of it be heard before saying so, or the
+                    // server starts the next track over the top of this one.
+                    out.drain();
+                    // All of it has now been heard, which the loop had no
+                    // chance to record: it stopped writing a device buffer
+                    // ago. Set before raising the event, not after -- the
+                    // event carries no values of its own, so whatever is
+                    // stored when the connection task encodes the frame is
+                    // what the server is told.
+                    link.stat.elapsed_ms.store(
+                        frames_out * 1000 / out_rate.max(1) as u64,
+                        Ordering::Relaxed,
+                    );
+                    link.event(b"STMu");
+                }
+                out.discard();
+                stream.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                link.stat.playing.store(false, Ordering::Relaxed);
+                // Deliberately not zeroed. `strm s` resets it for the next
+                // track, and zeroing here raced the event above: the server
+                // was told a track it had just played ended at 0 ms.
+                set_slim(&status, None);
                 if let Some(PlayerCmd::PlayQueue {
                     serial,
                     tracks,
@@ -2385,6 +2722,12 @@ fn spawn_player_thread(
                         stream,
                     }) => {
                         radio = Some((name, favicon, stream));
+                    }
+                    Ok(PlayerCmd::Slim(SlimCmd::Play {
+                        stream: st,
+                        link: lk,
+                    })) => {
+                        slim = Some((st, lk));
                     }
                     Ok(PlayerCmd::Stop) => {
                         queue.clear();
@@ -2582,6 +2925,19 @@ fn spawn_player_thread(
                             radio = Some((name, favicon, stream));
                             break 'track TrackOutcome::Stopped;
                         }
+                        Ok(PlayerCmd::Slim(SlimCmd::Play {
+                            stream: st,
+                            link: lk,
+                        })) => {
+                            slim = Some((st, lk));
+                            break 'track TrackOutcome::Stopped;
+                        }
+                        // A pause or a stop from Music Assistant while the
+                        // Plex queue is what is playing. It is talking about
+                        // its own track, which is not this one, so there is
+                        // nothing here to do -- and this is the whole reason
+                        // these are not the generic transport commands.
+                        Ok(PlayerCmd::Slim(_)) => {}
                         Ok(PlayerCmd::Stop) => break 'track TrackOutcome::Stopped,
                         Ok(PlayerCmd::SetBytes(index, b)) => {
                             if let Some(t) = queue.get_mut(index) {
@@ -3834,6 +4190,21 @@ function npvGo(label, load) {
 function renderNowPlaying() {
   if (!npvOpen) return;
   const box = $("npv");
+  // Music Assistant tells us even less than a station does: SlimProto sends
+  // the track name as pixels for a display this player does not have.
+  if (last && last.slim) {
+    const sig = "slim|" + (last.slim.paused ? "p" : "r");
+    if (sig === npvSig) return;
+    npvSig = sig;
+    box.innerHTML = "";
+    box.appendChild(el(`<div class="cover station ph">&#9835;</div>`));
+    box.appendChild(el(`<div class="info">
+      <div class="sub">Music Assistant</div>
+      <h1>${last.slim.paused ? "Paused" : "Playing"}</h1>
+      <div class="meta">Use Music Assistant to choose what plays</div>
+    </div>`));
+    return;
+  }
   // A station fills this view too, with what little a stream tells us.
   if (last && last.radio) {
     const r = last.radio;
@@ -4129,9 +4500,13 @@ function paint() {
   // Radio is its own mode: it has no queue entry, and `state` stays stopped so
   // that Plex controllers leave us alone (decision 2).
   const r = last.radio;
-  $("np-title").textContent = r ? (r.title || r.name) : (t ? t.title : "Nothing playing");
-  $("np-artist").textContent = r ? (r.title ? r.name : "Internet radio") : (t ? (t.artist || "") : "");
-  const art = r ? stationIcon(r.favicon) : (t ? thumb(t.thumb, 120) : "");
+  // And so is Music Assistant, for the same reason.
+  const sl = last.slim;
+  $("np-title").textContent = sl ? "Music Assistant"
+    : r ? (r.title || r.name) : (t ? t.title : "Nothing playing");
+  $("np-artist").textContent = sl ? "Playing through this player"
+    : r ? (r.title ? r.name : "Internet radio") : (t ? (t.artist || "") : "");
+  const art = sl ? "" : r ? stationIcon(r.favicon) : (t ? thumb(t.thumb, 120) : "");
   const cover = $("np-cover");
   // Remembering the URL that failed matters: paint() runs four times a
   // second, and clearing a broken src without it would re-request the same
@@ -4143,10 +4518,10 @@ function paint() {
     $("np-art").removeAttribute("src");
     cover.classList.remove("has-art");
   }
-  const sounding = r ? !r.paused : last.state === "playing";
+  const sounding = sl ? !sl.paused : r ? !r.paused : last.state === "playing";
   $("ic-play").style.display = sounding ? "none" : "";
   $("ic-pause").style.display = sounding ? "" : "none";
-  let pos = r ? 0 : (last.position_ms || 0);
+  let pos = (r || sl) ? 0 : (last.position_ms || 0);
   if (!r && last.state === "playing") pos += Date.now() - lastAt;
   const dur = r ? 0 : (t ? t.duration_ms : 0);
   if (dur) pos = Math.min(pos, dur);
@@ -4329,7 +4704,7 @@ function paintVu(d) {
 // `stopped` on purpose -- it lives apart from the state and the queue -- so
 // it has to be asked after separately.
 const vuWanted = () => !document.hidden && (npvOpen || eqOpen) && !!last &&
-                       (last.state === "playing" || !!last.radio);
+                       (last.state === "playing" || !!last.radio || !!last.slim);
 
 async function vuLoop() {
   const on = vuWanted();
@@ -5884,7 +6259,7 @@ async fn radio_play_handler(
         return (StatusCode::BAD_GATEWAY, "no stream url for that station").into_response();
     }
 
-    let stream = Arc::new(RadioStream::default());
+    let stream = Arc::new(RadioStream::radio());
     tokio::spawn(pump_radio(
         state.client.clone(),
         url,
@@ -6654,6 +7029,18 @@ async fn main() -> anyhow::Result<()> {
     let levels = Arc::new(Levels::new());
     let player_tx = spawn_player_thread(status.clone(), settings.eq.clone(), levels.clone());
 
+    // Music Assistant has no Plex player provider, so GDM above does not
+    // reach it; this is the route that does. It also puts the player into
+    // Home Assistant a second time, through the Music Assistant integration.
+    slim::spawn(
+        slim::Settings {
+            enabled: settings.slim_enabled,
+            server: settings.slim_server.clone(),
+            mac: slim::mac_from_identifier(client_identifier()),
+        },
+        player_tx.clone(),
+    );
+
     let state = AppState {
         client,
         server_url: cfg.server_url.clone(),
@@ -6727,6 +7114,34 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod settings_tests {
+    use super::*;
+
+    // A derived `Default` gives `false` where serde's gives `true`, and then
+    // a missing settings file and an empty one behave differently -- which
+    // nobody would find until a Pi wrote `{}` and SlimProto quietly stopped
+    // working. This compares the two rather than trusting them to agree.
+    #[test]
+    fn no_file_and_an_empty_file_mean_the_same_thing() {
+        let empty: Settings = serde_json::from_str("{}").expect("every field defaults");
+        let fallback = Settings::default();
+        assert_eq!(
+            serde_json::to_value(&empty).unwrap(),
+            serde_json::to_value(&fallback).unwrap()
+        );
+    }
+
+    // Decision 18: a file from a newer build must survive a rollback, and one
+    // from an older build must load here.
+    #[test]
+    fn an_unknown_field_does_not_stop_a_file_loading() {
+        let s: Settings =
+            serde_json::from_str(r#"{"something_from_a_later_build": 7}"#).expect("loads");
+        assert!(s.slim_enabled);
+    }
 }
 
 #[cfg(test)]
