@@ -361,6 +361,35 @@ const RECONNECT_MAX: Duration = Duration::from_secs(60);
 /// `RadioStream::track` does not drop anything, so this is what bounds it.
 const HIGH_WATER: usize = 1024 * 1024;
 
+/// Where the SlimProto link stands, reported in `/api/status`.
+///
+/// Distinct from `PlayerStatus::slim`, which is set only while a track from
+/// the server is actually playing. This answers the prior question — is
+/// there a server, and are we talking to it — which otherwise can only be
+/// read off stderr. A Buildroot box with no journal and no shell keeps no
+/// stderr to read, so on the hardware this project targets that is no
+/// answer at all.
+#[derive(Clone, Default, serde::Serialize)]
+pub struct LinkState {
+    pub enabled: bool,
+    pub connected: bool,
+    /// What the server calls itself, once discovery has heard from one.
+    pub server: Option<String>,
+    pub address: Option<String>,
+    /// Why not, when that is known. Kept after a drop rather than cleared,
+    /// so the reason for a reconnect loop survives long enough to be read.
+    pub error: Option<String>,
+}
+
+/// Rare by nature — a connect or a drop — so bumping `generation` here does
+/// not fall foul of decision 22. It is seconds to minutes apart, not the
+/// twenty times a second that kept the meter out of the status.
+fn set_link(status: &crate::SharedStatus, f: impl FnOnce(&mut LinkState)) {
+    let mut s = status.lock().unwrap();
+    f(&mut s.slim_link);
+    s.generation += 1;
+}
+
 pub struct Settings {
     pub enabled: bool,
     /// What to call this player on the server. Sent in answer to `setd`,
@@ -372,19 +401,33 @@ pub struct Settings {
     pub mac: [u8; 6],
 }
 
-pub fn spawn(settings: Settings, player_tx: std::sync::mpsc::Sender<PlayerCmd>) {
+pub fn spawn(
+    settings: Settings,
+    player_tx: std::sync::mpsc::Sender<PlayerCmd>,
+    status: crate::SharedStatus,
+) {
+    set_link(&status, |l| l.enabled = settings.enabled);
     if !settings.enabled {
         return;
     }
     tokio::spawn(async move {
         let mut wait = RECONNECT;
         loop {
-            match locate(&settings).await {
+            match locate(&settings, &status).await {
                 Some(addr) => {
                     wait = RECONNECT;
-                    if let Err(e) = serve(addr, &settings, &player_tx).await {
-                        eprintln!("slimproto: disconnected from {addr}: {e:#}");
-                    }
+                    let outcome = serve(addr, &settings, &player_tx, &status).await;
+                    let reason = match outcome {
+                        Err(e) => {
+                            eprintln!("slimproto: disconnected from {addr}: {e:#}");
+                            Some(format!("{e:#}"))
+                        }
+                        Ok(()) => Some("the connection ended".to_string()),
+                    };
+                    set_link(&status, |l| {
+                        l.connected = false;
+                        l.error = reason;
+                    });
                     // Only now, so a reconnect does not stop audio that is
                     // still playing fine.
                     let _ = player_tx.send(PlayerCmd::Slim(SlimCmd::Stop));
@@ -400,6 +443,10 @@ pub fn spawn(settings: Settings, player_tx: std::sync::mpsc::Sender<PlayerCmd>) 
                              looking again, less and less often"
                         );
                     }
+                    set_link(&status, |l| {
+                        l.connected = false;
+                        l.error = Some("no server answered discovery".to_string());
+                    });
                     wait = (wait * 2).min(RECONNECT_MAX);
                 }
             }
@@ -408,19 +455,30 @@ pub fn spawn(settings: Settings, player_tx: std::sync::mpsc::Sender<PlayerCmd>) 
     });
 }
 
-async fn locate(settings: &Settings) -> Option<std::net::SocketAddr> {
+async fn locate(
+    settings: &Settings,
+    status: &crate::SharedStatus,
+) -> Option<std::net::SocketAddr> {
     if let Some(manual) = &settings.server {
         let with_port = if manual.contains(':') {
             manual.clone()
         } else {
             format!("{manual}:{SLIM_PORT}")
         };
-        return tokio::net::lookup_host(&with_port).await.ok()?.next();
+        let found = tokio::net::lookup_host(&with_port).await.ok()?.next();
+        set_link(status, |l| {
+            l.server = Some("(configured)".to_string());
+            if found.is_none() {
+                l.error = Some(format!("{with_port} does not resolve"));
+            }
+        });
+        return found;
     }
     let found = discover(Duration::from_secs(2)).await?;
     let addr = format!("{}:{}", found.address, SLIM_PORT);
     let parsed = tokio::net::lookup_host(&addr).await.ok()?.next()?;
     println!("slimproto: found \"{}\" at {}", found.name, found.address);
+    set_link(status, |l| l.server = Some(found.name.clone()));
     Some(parsed)
 }
 
@@ -463,6 +521,7 @@ async fn serve(
     addr: std::net::SocketAddr,
     settings: &Settings,
     player_tx: &std::sync::mpsc::Sender<PlayerCmd>,
+    status: &crate::SharedStatus,
 ) -> anyhow::Result<()> {
     let sock = tokio::net::TcpStream::connect(addr).await?;
     sock.set_nodelay(true).ok();
@@ -499,6 +558,11 @@ async fn serve(
         "slimproto: connected to {addr} as {}",
         mac_string(settings.mac)
     );
+    set_link(status, |l| {
+        l.connected = true;
+        l.address = Some(addr.to_string());
+        l.error = None;
+    });
 
     // The player thread's own events: the ones only it can know.
     {

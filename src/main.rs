@@ -1571,6 +1571,11 @@ struct PlayerStatus {
     radio: Option<RadioNow>,
     // Set while Music Assistant is playing through us. See SlimNow.
     slim: Option<SlimNow>,
+    // Whether there is a SlimProto server and whether we are talking to it,
+    // which is a different question from whether it is playing. The targets
+    // this runs on may keep no stderr at all, so without this there is no
+    // way to tell a server that was never found from one that rejected us.
+    slim_link: slim::LinkState,
     // A one-off message for the web UI to show. The player thread finds some
     // failures that no HTTP handler can report, because the request that
     // started the work has long since returned 200 - a station that will not
@@ -7088,6 +7093,7 @@ async fn main() -> anyhow::Result<()> {
             mac: slim::mac_from_identifier(client_identifier()),
         },
         player_tx.clone(),
+        status.clone(),
     );
 
     let state = AppState {

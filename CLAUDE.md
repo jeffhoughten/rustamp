@@ -591,6 +591,20 @@ Each of these cost real debugging. They look arbitrary; they aren't.
     because a slider that disagrees with what you hear is worse than one
     that moves by itself.
 
+    **`slim_link` answers a different question from `slim`.** `slim` is set
+    only while a track from the server is playing; `slim_link` says whether
+    there is a server and whether we are talking to it, which is the prior
+    question and the one that is actually hard to answer. It exists because
+    the stderr this would otherwise be read from does not survive on the
+    hardware this targets: a Buildroot box with no journal and no shell
+    keeps none of it, so "is it even connected?" had no answer short of
+    guessing. It carries the failure text as well as the flag, because
+    "nothing answered discovery" and "the server refused us" need different
+    things done about them and look identical from outside. Writing it bumps
+    `generation`, which decision 22 warns about — but a connect or a drop is
+    seconds-to-minutes apart, not the twenty times a second that kept the
+    meter out of the status.
+
     `SlimCmd` is its own command rather than reusing `Pause`/`Resume`/`Stop`:
     Music Assistant has no idea the Plex queue exists and will happily send a
     pause while the queue is what is playing, which a shared command would
@@ -753,6 +767,14 @@ much. Checks that catch most regressions:
   `rx` must climb in steps rather than arriving in one go: that is the
   downloader waiting on the player, which is the only thing keeping a whole
   album out of memory.
+
+- Check `curl http://PLAYER:32500/api/status | jq .slim_link` in each of
+  the states it has to tell apart. Measured, in order: switched off is
+  `{"enabled":false,...}`; a configured server that is not running reports
+  `connected:false` with the refusal text; a server that appears reports
+  `connected:true` with its address; one found by discovery names itself
+  (`"server":"Music Assistant"`); and a server that goes away flips
+  `connected` back to false while *keeping* the address and the reason.
 
 - With Music Assistant itself: Settings -> Providers -> + Add Provider ->
   Squeezelite, then confirm RustAmp appears as a player. Play something and
