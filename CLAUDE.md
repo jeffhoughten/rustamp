@@ -321,16 +321,62 @@ Each of these cost real debugging. They look arbitrary; they aren't.
       which the page draws as a blank meter with nothing to say why. Same
       hazard as the equaliser's NaN check, a different door.
 
-    The dB mapping belongs to the page, not the daemon: `/api/levels`
-    reports linear amplitude and the bar spends its travel over 60 dB,
-    because linear amplitude puts nearly all of the bar in the top few dB
-    and makes quiet music look like silence.
+    The scale belongs to the page, not the daemon: `/api/levels` reports
+    linear amplitude. See decision 23 for what the page does with it.
 
-    One knock-on. The transport bar grew, and the queue and equaliser
-    drawers stop at its top from a hardcoded offset — two of them, one per
-    breakpoint. They now follow `--np-h`, which a `ResizeObserver` keeps in
-    step with the bar's real height, rather than a third number to keep
-    correct by hand.
+    One knock-on. The queue and equaliser drawers stopped at the top of the
+    transport bar from a hardcoded offset — two of them, one per breakpoint
+    — and the bar's height has now changed twice. They follow `--np-h`,
+    which a `ResizeObserver` keeps in step with the bar's real height,
+    rather than numbers to keep correct by hand.
+
+23. **The meter is drawn on the now playing view, not in the transport bar,
+    and it is polled only while something is drawing it.** It began as two
+    small bars beside the transport controls, where it was too small to say
+    anything and read as an ornament on a strip of buttons. It is now a
+    rolling stereo envelope: left above a centre line, right below, newest
+    column at the right edge, about fifteen seconds of history, built from
+    the same `/api/levels` frames.
+
+    - **It lives outside the block `renderNowPlaying()` rewrites.** That
+      function replaces the view's `innerHTML` whenever the track changes,
+      which would throw the trace and the canvas away with it. `#npvu` is
+      its own element after `#npv`, shown and hidden with the same flag.
+    - **The history is the page's, not the daemon's.** `Levels` stays a
+      handful of current values; what the daemon publishes does not grow
+      because the page wants to draw a trace.
+    - **Polled only when the now playing view or the equaliser drawer is
+      open.** Eleven requests a second is real traffic on the link decision
+      21 is about, and no other view has anywhere to put a level. The bar
+      version polled whenever playback was running, including while
+      browsing a library, which was most of the time.
+    - **Height is amplitude to the 0.7 power, not dB and not linear.**
+      Linear spends nearly all its travel in the top few dB and makes quiet
+      music look like silence — that is why the bar used 60 dB of travel.
+      But over 60 dB a brickwalled rock master sits in the top third and
+      the trace draws as a solid slab, which is what sent this to the now
+      playing view in the first place. The 0.7 power is close to how
+      loudness is heard, and it separates the peak envelope from the RMS
+      inside it, which is what makes this read as a waveform. −60 dB still
+      rounds up to one pixel, so the usable floor is where it was. Measured
+      on the same track: a remastered AC/DC peak-to-RMS of 0 and −19.7 dB
+      draws as 100% and 20% of the half-height, against 100% and 67% over
+      60 dB.
+    - **Peak is drawn as a translucent envelope with the RMS solid inside
+      it**, two passes over the history rather than a line per column. Peak
+      ticks floating detached above the fill read as noise; filled, they
+      are the shape a waveform has.
+    - **Clipping is a mark on the columns it happened in**, not only a
+      lamp. A lamp says the clamp is cutting *now*; the marks say when it
+      started and how long it ran, which is what separates a preamp that is
+      a little high from one that is far too high. There is still a lamp,
+      and it is in two places — here, and beside the preamp in the
+      equaliser drawer, which opens over any view and is usually the cause.
+    - **The canvas is sized in device pixels from its CSS box.** A
+      one-pixel graticule line drawn into a stretched backing store is a
+      grey smudge on a phone. Setting `width`/`height` does not change the
+      CSS box, so the `ResizeObserver` that redraws on a resize does not
+      feed back on itself.
 
 ## Conventions
 
@@ -418,12 +464,19 @@ much. Checks that catch most regressions:
   Flat and confirm it goes back. Leave it on across a track change and over
   a station, which build their filters separately. The faders are vertical
   via `writing-mode`, so check on a phone as well that up is louder.
-- Play something and watch the meter in the transport bar: two bars that
-  move apart from each other, a peak tick ahead of each, and nothing left
-  standing a moment after playback stops. Leave it across a track change
-  and over a station — they are separate loops through the same function.
-- Raise the equaliser preamp until the clip dot lights, then drop it and
-  confirm it goes out. It is the only sign the clamp is doing anything.
+- Play something, open the now playing view and watch the meter: a stereo
+  trace scrolling right to left, the two halves moving apart from each
+  other, and an empty strip with its centre line a moment after playback
+  stops. Leave it across a track change and over a station — they are
+  separate loops through the same function. Check a loud modern master and
+  something quieter: the first should fill the strip and the second sit
+  well inside it, which is the whole point of the 0.7 power in decision 23.
+- Browse the library with the now playing view closed and confirm nothing
+  is asking for `/api/levels`. It is eleven requests a second and only two
+  views can draw it.
+- Raise the equaliser preamp until the lamp beside it lights, then drop it.
+  The lamp should go out and the red marks should stay in the trace and
+  scroll off the left — they are the record of when the clamp was cutting.
 - Open the queue and equaliser drawers on a phone and confirm neither
   overlaps the transport bar (regression test for `--np-h`).
 - Search, and browse by album and by song title, on a library big enough to

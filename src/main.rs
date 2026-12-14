@@ -2820,6 +2820,40 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     #npv h1 { font-size: 26px; }
   }
 
+  /* Output visualization. A rolling stereo envelope -- left above the centre
+     line, right below, newest column at the right edge. It sits outside the
+     block that renderNowPlaying() rewrites, so a track change does not throw
+     the trace away along with the markup around it. */
+  #npvu { display: none; }
+  #npvu.on { display: block; margin: 0 0 36px; }
+  #npvu .head {
+    display: flex; align-items: baseline; gap: 10px; margin-bottom: 8px;
+    color: var(--muted); font-size: 12px; letter-spacing: .12em; text-transform: uppercase;
+  }
+  #npvu .head .sp { flex: 1; }
+  #npvu .head .scale { color: #5a5a62; letter-spacing: .06em; }
+  #npvu .db {
+    color: var(--text); font-size: 14px; letter-spacing: 0; text-transform: none;
+    font-variant-numeric: tabular-nums;
+  }
+  #npvu .clip {
+    display: flex; align-items: center; gap: 6px; color: #5a5a62;
+    transition: color 120ms linear;
+  }
+  #npvu .clip.on { color: #ff4d4d; }
+  #npvu .wrap {
+    position: relative; background: var(--panel); border-radius: var(--radius);
+    padding: 10px 12px; overflow: hidden;
+  }
+  #npvu canvas { display: block; width: 100%; height: 150px; }
+  #npvu .ch { position: absolute; left: 18px; color: #4a4a52; font-size: 11px; letter-spacing: .1em; }
+  #npvu .ch.l { top: 12px; }
+  #npvu .ch.r { bottom: 12px; }
+  @media (max-width: 720px) {
+    #npvu.on { margin-bottom: 24px; }
+    #npvu canvas { height: 104px; }
+  }
+
   /* Artwork placeholder, for items the library has no image for */
   .ph { display: grid; place-items: center; background: var(--panel-2); color: #4a4a52; }
   .art.ph { font-size: 38px; }
@@ -2906,27 +2940,16 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   #np .meta .a { color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #np .center { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 320px; }
   #np .ctl { display: flex; align-items: center; gap: 18px; }
-  /* Output meter. The gradient is on the track, which is always full width,
-     and the mask covers what the level does not reach — so a given colour
-     means a given level wherever the bar happens to end. A gradient on an
-     element whose width changes slides its own colours around instead. */
-  #np .vu { display: flex; align-items: center; gap: 8px; width: 100%; }
-  #np .vu-bars { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
-  #np .vu-track {
-    position: relative; height: 4px; border-radius: 2px; overflow: hidden;
-    background: linear-gradient(90deg, var(--accent) 0%, var(--accent) 62%, #ffd166 82%, #ff4d4d 100%);
-  }
-  #np .vu-mask { position: absolute; top: 0; bottom: 0; right: 0; left: 0; background: #333; transition: left 90ms linear; }
-  #np .vu-pk {
-    position: absolute; top: 0; bottom: 0; left: 0; width: 2px;
-    background: var(--text); opacity: .8; transform: translateX(-100%);
-    transition: left 90ms linear;
-  }
   /* Lit when the clamp has had to cut samples. Ten bands at +12 dB put a
      square wave about 9x over full scale, and the clamp hides all of it, so
-     without this the only symptom of too much preamp is that it sounds bad. */
-  #np .vu-clip { flex: none; width: 7px; height: 7px; border-radius: 50%; background: #333; transition: background 120ms linear; }
-  #np .vu-clip.on { background: #ff4d4d; }
+     without this the only symptom of too much preamp is that it sounds bad.
+     It is in two places: the visualization, and beside the preamp that
+     usually causes it, since that drawer opens over any view. */
+  .cliplamp {
+    flex: none; width: 8px; height: 8px; border-radius: 50%; background: #333;
+    transition: background 120ms linear, box-shadow 120ms linear;
+  }
+  .cliplamp.on { background: #ff4d4d; box-shadow: 0 0 8px #ff4d4d; }
   .ib {
     background: none; border: 0; color: var(--text); cursor: pointer; padding: 4px;
     display: inline-flex; align-items: center; justify-content: center;
@@ -3044,6 +3067,20 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
 <main>
   <div id="npv"></div>
+  <div id="npvu">
+    <div class="head">
+      <span>Output</span>
+      <span class="sp"></span>
+      <span class="scale">peak</span>
+      <span class="db" id="vu-db">&#8722;&#8734; dB</span>
+      <span class="clip" id="vu-clipbox" title="The clamp is cutting samples - lower the equalizer preamp">
+        <span class="cliplamp" id="vu-clip"></span>Clip</span>
+    </div>
+    <div class="wrap" title="Peak envelope with the RMS level inside it. The lines mark &#8722;6 and &#8722;20 dB.">
+      <span class="ch l">L</span><span class="ch r">R</span>
+      <canvas id="vu-cv" aria-hidden="true"></canvas>
+    </div>
+  </div>
   <div id="hero"></div>
   <div id="content"></div>
 </main>
@@ -3066,6 +3103,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       <span>Preamp</span>
       <input type="range" id="eq-pre" min="-12" max="12" step="0.5" value="0">
       <span class="db" id="eq-pre-db">0.0 dB</span>
+      <span class="cliplamp" id="eq-clip" title="The clamp is cutting samples - cut the preamp"></span>
     </div>
     <p class="eqnote">Boosting bands can clip, which sounds like crackle on
       loud passages. Cut the preamp by about as much as the largest boost to
@@ -3110,12 +3148,6 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
         <svg viewBox="0 0 24 24"><path d="M3 6h12v2H3zm0 5h12v2H3zm0 5h8v2H3zm14-6v6.3a2.5 2.5 0 1 0 2 2.45V12h3v-2h-5z"/></svg>
       </button>
     </div>
-    <div class="vu" id="np-vu" aria-hidden="true">
-      <div class="vu-bars">
-        <div class="vu-track"><div class="vu-mask" id="vu-m0"></div><div class="vu-pk" id="vu-p0"></div></div>
-        <div class="vu-track" id="vu-t1"><div class="vu-mask" id="vu-m1"></div><div class="vu-pk" id="vu-p1"></div></div>
-      </div>
-      <div class="vu-clip" id="vu-clip" title="Clipping - lower the equalizer preamp"></div>
     </div>
     <div class="prog">
       <span id="np-pos">0:00</span>
@@ -3736,10 +3768,12 @@ function toggleNowPlaying() {
   npvOpen = !npvOpen;
   $("npv-btn").classList.toggle("on", npvOpen);
   $("npv").classList.toggle("on", npvOpen);
+  $("npvu").classList.toggle("on", npvOpen);
   // Hide the library rather than discard it; nothing needs re-fetching.
   $("hero").style.display = npvOpen ? "none" : "";
   $("content").style.display = npvOpen ? "none" : "";
   npvSig = "";
+  if (npvOpen) drawVu();
   renderNowPlaying();
 }
 
@@ -4117,42 +4151,150 @@ async function poll() {
 // stacks requests behind each other, and the browser's ~6 connections per
 // host are already shared with the artwork loader.
 const VU_MS = 90;
+// Three pixels of trace and one of gap. The gap is what makes it read as a
+// meter rather than a smear, and it fixes how much history fits -- about
+// thirteen seconds across a desktop window.
+const VU_COL = 4;
 let vuClips = -1, vuClipAt = 0;
+// One entry per poll, newest last. Trimmed to the number of columns that fit,
+// so a narrow window shows less history rather than squeezing more into it.
+let vuHist = [];
+let vuGrad = null, vuGradH = 0;
 
-// Sixty dB of travel. Linear amplitude spends nearly the whole bar in the
-// top few dB, which makes quiet music look like silence.
-const vuPct = (x) => {
-  if (!(x > 0)) return 0;
-  const db = 20 * Math.log10(x);
-  return Math.max(0, Math.min(100, (db + 60) * (100 / 60)));
-};
+// Amplitude to height. Not linear -- a linear envelope spends nearly all of
+// its travel in the top few dB and makes quiet music look like silence. Not
+// the sixty-dB scale a bar meter wants either: over that range a brickwalled
+// rock master sits in the top third and the trace draws as a solid slab. The
+// 0.7 power is close to how loudness is heard -- sones go roughly as pressure
+// to the 0.6 -- and it is what separates the peak envelope from the RMS
+// inside it, which is what makes this read as a waveform rather than a block
+// of colour. A sample at -60 dB still rounds up to one pixel, so the usable
+// floor is where the bar's was.
+const vuFrac = (x) => (x > 0 ? Math.min(1, Math.pow(x, 0.7)) : 0);
 
-function paintVu(d) {
-  $("vu-t1").style.display = d.channels === 1 ? "none" : "";
-  for (let i = 0; i < 2; i++) {
-    $("vu-m" + i).style.left = vuPct(d.rms[i]) + "%";
-    $("vu-p" + i).style.left = vuPct(d.peak[i]) + "%";
-  }
-  // The count only rises, so any increase means the clamp cut something
-  // since the last poll however slowly the page is polling. It starts at -1
-  // so that clipping from before the page opened is adopted in silence,
-  // the same way a notice already waiting in the status is.
-  if (vuClips >= 0 && d.clips > vuClips) vuClipAt = Date.now();
-  vuClips = d.clips;
-  $("vu-clip").classList.toggle("on", Date.now() - vuClipAt < 1200);
+function vuCtx() {
+  const cv = $("vu-cv"), box = cv.getBoundingClientRect();
+  if (!box.width) return null;
+  // Device pixels, not CSS pixels: a one-pixel graticule line drawn into a
+  // stretched backing store comes out as a grey smudge on a phone or on a
+  // scaled display.
+  const dpr = window.devicePixelRatio || 1;
+  const w = Math.round(box.width * dpr), h = Math.round(box.height * dpr);
+  if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; vuGrad = null; }
+  return { g: cv.getContext("2d"), w, h, dpr, px: Math.max(1, Math.round(dpr)) };
 }
 
-// A station reports `stopped` on purpose -- it lives apart from the state
-// and the queue -- so it has to be asked after separately.
-const vuActive = () => !document.hidden && !!last && (last.state === "playing" || !!last.radio);
+function drawVu() {
+  const c = vuCtx();
+  if (!c) return;
+  const { g, w, h, dpr, px } = c;
+  const col = Math.max(2, Math.round(VU_COL * dpr));
+  const bar = Math.max(1, col - px);
+  const cols = Math.max(1, Math.floor(w / col));
+  if (vuHist.length > cols) vuHist.splice(0, vuHist.length - cols);
+  const mid = Math.round(h / 2), span = mid - 2 * px;
+
+  g.clearRect(0, 0, w, h);
+  // The graticule and the centre line are drawn with nothing playing too: an
+  // empty strip with a scale in it reads as a meter at rest, an empty box
+  // reads as something that failed to load.
+  g.fillStyle = "rgba(255,255,255,.055)";
+  for (const dB of [-6, -20]) {
+    const y = Math.round(vuFrac(Math.pow(10, dB / 20)) * span);
+    g.fillRect(0, mid - y, w, px); g.fillRect(0, mid + y, w, px);
+  }
+  g.fillStyle = "rgba(255,255,255,.14)";
+  g.fillRect(0, mid, w, px);
+
+  if (!vuGrad || vuGradH !== h) {
+    // Mirrored outward from the centre, so a height means a colour on both
+    // halves -- the same thing the bar this replaced did along its length.
+    // Built once per size; a gradient per column would be most of the cost.
+    // Colours are rgb() rather than hex because the page is a Rust raw
+    // string, and a quote followed by a hash closes it.
+    vuGrad = g.createLinearGradient(0, mid - span, 0, mid + span);
+    for (const [at, hue] of [[0, "rgb(255,77,77)"], [.18, "rgb(255,209,102)"],
+                             [.44, "rgb(255,140,66)"], [.5, "rgb(150,70,28)"],
+                             [.56, "rgb(255,140,66)"], [.82, "rgb(255,209,102)"],
+                             [1, "rgb(255,77,77)"]]) vuGrad.addColorStop(at, hue);
+    vuGradH = h;
+  }
+
+  // Two passes rather than one: the peak envelope translucent, the RMS inside
+  // it solid -- the shape a waveform has, and the reason the two are legible
+  // at once. One fillStyle and one alpha for the lot; switching either per
+  // column is most of what a draw costs.
+  g.fillStyle = vuGrad;
+  for (const rms of [false, true]) {
+    g.globalAlpha = rms ? 1 : .34;
+    for (let i = 0; i < vuHist.length; i++) {
+      const f = vuHist[i];
+      // Newest at the right edge, so the trace grows in from the right and
+      // then scrolls, instead of starting mid-strip and jumping when it fills.
+      const x = w - (vuHist.length - i) * col;
+      const up = Math.round(vuFrac(rms ? f.l : f.pl) * span);
+      const dn = Math.round(vuFrac(rms ? f.r : f.pr) * span);
+      if (up > 0) g.fillRect(x, mid - up, bar, up);
+      if (dn > 0) g.fillRect(x, mid + px, bar, dn);
+    }
+  }
+  g.globalAlpha = 1;
+  // Where the clamp cut something, over the column it happened in. The lamp
+  // says only that it is happening; this says when and for how long, which is
+  // what separates a preamp that is a little high from one that is far too
+  // high.
+  g.fillStyle = "rgb(255,77,77)";
+  for (let i = 0; i < vuHist.length; i++) {
+    if (vuHist[i].clip) g.fillRect(w - (vuHist.length - i) * col, 0, bar, 2 * px);
+  }
+}
+
+// Both lamps at once: the one in the visualization and the one beside the
+// preamp, which is reachable from any view.
+function vuLamp(on) {
+  $("vu-clipbox").classList.toggle("on", on);
+  $("vu-clip").classList.toggle("on", on);
+  $("eq-clip").classList.toggle("on", on);
+}
+
+function paintVu(d) {
+  // The count only rises, so any increase means the clamp cut something since
+  // the last poll however slowly the page is polling. It starts at -1 so that
+  // clipping from before the page opened is adopted in silence, the same way
+  // a notice already waiting in the status is.
+  const clipped = vuClips >= 0 && d.clips > vuClips;
+  if (clipped) vuClipAt = Date.now();
+  vuClips = d.clips;
+  // Mono arrives in one bin; mirroring it keeps the trace symmetric rather
+  // than drawing half a meter.
+  const mono = d.channels === 1;
+  vuHist.push({ l: d.rms[0], r: mono ? d.rms[0] : d.rms[1],
+                pl: d.peak[0], pr: mono ? d.peak[0] : d.peak[1], clip: clipped });
+  const pk = Math.max(d.peak[0], d.peak[1]);
+  $("vu-db").textContent = pk > 0 ? (20 * Math.log10(pk)).toFixed(1) + " dB" : "\u2212\u221E dB";
+  vuLamp(Date.now() - vuClipAt < 1200);
+  drawVu();
+}
+
+// Polled only while something is drawing it: the now playing view, or the
+// equalizer drawer's lamp. Eleven requests a second is real traffic on a weak
+// link, and no other view has anywhere to put a level. A station reports
+// `stopped` on purpose -- it lives apart from the state and the queue -- so
+// it has to be asked after separately.
+const vuWanted = () => !document.hidden && (npvOpen || eqOpen) && !!last &&
+                       (last.state === "playing" || !!last.radio);
 
 async function vuLoop() {
-  const on = vuActive();
+  const on = vuWanted();
   if (on) {
     try { paintVu(await (await fetch("/api/levels")).json()); } catch (e) {}
-  } else {
-    // Let the bars fall to rest rather than freeze at the last frame.
-    paintVu({ rms: [0, 0], peak: [0, 0], clips: vuClips, channels: 2, live: false });
+  } else if (vuHist.length) {
+    // The trace is of what is playing now, so it goes rather than standing
+    // frozen at whatever the last frame happened to be.
+    vuHist = [];
+    $("vu-db").textContent = "\u2212\u221E dB";
+    vuLamp(false);
+    drawVu();
   }
   setTimeout(vuLoop, on ? VU_MS : 400);
 }
@@ -4175,6 +4317,7 @@ $("home").onclick = () => { if (npvOpen) toggleNowPlaying(); leaveSearch(); };
 showSections();
 poll(); setInterval(poll, 1000); setInterval(paint, 250);
 npHeight(); new ResizeObserver(npHeight).observe($("np"));
+new ResizeObserver(() => { if (npvOpen) drawVu(); }).observe($("vu-cv"));
 vuLoop();
 </script>
 </body>
