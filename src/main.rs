@@ -1446,6 +1446,12 @@ enum SlimCmd {
     Pause,
     Resume,
     Stop,
+    // The server's volume for this player. Applied only while this mode is
+    // the one playing: Music Assistant sends it on connect, before it has
+    // played anything and whether or not it ever will, and letting that
+    // reach the player's own volume turned a Plex queue down to 1% the
+    // moment the daemon found a server.
+    Volume(u8),
 }
 
 enum PlayerCmd {
@@ -1653,6 +1659,16 @@ fn set_eq(status: &SharedStatus, eq: &EqSettings) {
 fn set_repeat(status: &SharedStatus, repeat: u8) {
     let mut s = status.lock().unwrap();
     s.repeat = repeat;
+    s.generation += 1;
+}
+
+// Switching in or out of SlimProto changes the volume without a command
+// having asked for it, so the status has to be told; the web UI's slider
+// reads it, and a slider that disagrees with what you hear is worse than
+// one that moves on its own.
+fn set_volume_field(status: &SharedStatus, volume: u8) {
+    let mut s = status.lock().unwrap();
+    s.volume = volume;
     s.generation += 1;
 }
 
@@ -2232,6 +2248,10 @@ fn spawn_player_thread(
         // A track Music Assistant has told us to play. Its own mode, like
         // radio: no Plex queue stands behind it.
         let mut slim: Option<(Arc<RadioStream>, Arc<slim::Link>)> = None;
+        // What the SlimProto server last asked for, held until that mode
+        // plays. The player's own volume is put back when it stops, so what
+        // Music Assistant does to its playback does not outlive it.
+        let mut slim_volume: u8 = 100;
         // Indices already played this shuffle pass, so every track gets a turn
         // before any repeats. Reset whenever the queue itself changes.
         let mut played: std::collections::HashSet<usize> = Default::default();
@@ -2344,6 +2364,10 @@ fn spawn_player_thread(
                                 set_eq(&status, &eq_settings);
                             }
                             Ok(PlayerCmd::Stop) => break 'radio,
+                            // Remembered, not applied: see the queue loop.
+                            Ok(PlayerCmd::Slim(SlimCmd::Volume(v))) => {
+                                slim_volume = v.min(100);
+                            }
                             Ok(PlayerCmd::Slim(SlimCmd::Play {
                                 stream: st,
                                 link: lk,
@@ -2419,6 +2443,9 @@ fn spawn_player_thread(
             // stops, and that this one has an end.
             if let Some((stream, link)) = slim.take() {
                 set_slim(&status, Some(SlimNow { paused: false }));
+                let volume_before_slim = volume;
+                volume = slim_volume;
+                set_volume_field(&status, volume);
                 let began = std::time::Instant::now();
                 while stream.buffered() < STREAM_PREBUFFER
                     && !stream.done.load(std::sync::atomic::Ordering::SeqCst)
@@ -2513,8 +2540,16 @@ fn spawn_player_thread(
                                 slim = Some((st, lk));
                                 break 'slim;
                             }
-                            Ok(PlayerCmd::SetVolume(v)) => {
+                            Ok(
+                                PlayerCmd::SetVolume(v)
+                                | PlayerCmd::Slim(SlimCmd::Volume(v)),
+                            ) => {
                                 volume = v.min(100);
+                                // Kept, so the server's level survives a
+                                // track change within this mode -- and so
+                                // does a change made here, which is the more
+                                // useful of the two to honour.
+                                slim_volume = volume;
                                 let mut st = status.lock().unwrap();
                                 st.volume = volume;
                                 st.generation += 1;
@@ -2601,6 +2636,8 @@ fn spawn_player_thread(
                 }
                 out.discard();
                 stream.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+                volume = volume_before_slim;
+                set_volume_field(&status, volume);
                 link.stat.playing.store(false, Ordering::Relaxed);
                 // Deliberately not zeroed. `strm s` resets it for the next
                 // track, and zeroing here raced the event above: the server
@@ -2728,6 +2765,12 @@ fn spawn_player_thread(
                         link: lk,
                     })) => {
                         slim = Some((st, lk));
+                    }
+                    // Remembered, not applied. This is the arm that was
+                    // doing the damage: the server sends its volume as soon
+                    // as it connects, with nothing playing.
+                    Ok(PlayerCmd::Slim(SlimCmd::Volume(v))) => {
+                        slim_volume = v.min(100);
                     }
                     Ok(PlayerCmd::Stop) => {
                         queue.clear();
@@ -2931,6 +2974,12 @@ fn spawn_player_thread(
                         })) => {
                             slim = Some((st, lk));
                             break 'track TrackOutcome::Stopped;
+                        }
+                        // Remembered, not applied: it belongs to the
+                        // server's own playback, which is not what is
+                        // coming out of the speakers right now.
+                        Ok(PlayerCmd::Slim(SlimCmd::Volume(v))) => {
+                            slim_volume = v.min(100);
                         }
                         // A pause or a stop from Music Assistant while the
                         // Plex queue is what is playing. It is talking about

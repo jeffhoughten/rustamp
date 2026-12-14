@@ -566,6 +566,22 @@ Each of these cost real debugging. They look arbitrary; they aren't.
     player has no display. Reporting playback we cannot describe would spend
     decision 2's blast radius for a blank screen.
 
+    **The server's volume applies only while the server is the thing
+    playing.** This one was learned the hard way. Music Assistant sends
+    `audg` as soon as a player connects — before it has played anything, and
+    whether or not it ever will — and mapping that onto the player's own
+    volume turned a Plex queue down to 1% the moment the daemon found a
+    server on the network. It presented as "no audio", with the progress bar
+    still moving and the meter flat, which is exactly the shape of a dead
+    audio device; the meter is what says otherwise, since it is taken after
+    the volume (decision 22), so flat-but-live means silence was *sent*.
+    So `audg` becomes `SlimCmd::Volume`, which every other mode remembers
+    and none of them acts on. The player's own level is put back when
+    SlimProto stops, so what the server does to its playback does not
+    outlive it — and both the switch in and the switch out tell the status,
+    because a slider that disagrees with what you hear is worse than one
+    that moves by itself.
+
     `SlimCmd` is its own command rather than reusing `Pause`/`Resume`/`Stop`:
     Music Assistant has no idea the Plex queue exists and will happily send a
     pause while the queue is what is playing, which a shared command would
@@ -719,6 +735,10 @@ much. Checks that catch most regressions:
   - `STMu` must carry the position the track ended at, not 0. Zeroing it in
     the player's clean-up raced the event, so the server was told a track it
     had just played ended at the start.
+  - The server's volume must **not** reach the player until the server is
+    what is playing. Send an `audg` while idle or while a Plex track is
+    going and `/api/status` must still report the volume you set; it should
+    change only once a `strm s` is playing, and change back when it stops.
 
   With the big file, `buf` must stay at or below the high-water mark and
   `rx` must climb in steps rather than arriving in one go: that is the

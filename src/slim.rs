@@ -632,7 +632,11 @@ fn handle(
         }
         b"audg" => {
             if let Some(v) = parse_audg(payload) {
-                let _ = player_tx.send(PlayerCmd::SetVolume(v));
+                // Not `SetVolume`. The server sends this on connect, before
+                // it has played anything, and it is its level for its own
+                // playback -- not an instruction to turn the whole player
+                // down while something else is using it.
+                let _ = player_tx.send(PlayerCmd::Slim(SlimCmd::Volume(v)));
             }
         }
         // Known and deliberately ignored: output enable, firmware settings,
