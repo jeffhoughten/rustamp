@@ -285,6 +285,53 @@ Each of these cost real debugging. They look arbitrary; they aren't.
     PMS's bytes untouched — an oversized listing beats a library that will
     not open.
 
+22. **The output meter is published apart from the status, and measured at
+    the very end of the chain.** Levels change about twenty times a second.
+    `generation` wakes every companion long-poll at once, so putting them in
+    `PlayerStatus` would have every Plex controller on the LAN re-polling at
+    that rate to collect something none of them can draw. `Levels` is a
+    handful of atomics with its own endpoint, `/api/levels`, and the page
+    reads it on its own timer — self-scheduling rather than `setInterval`,
+    because a fixed timer stacks requests on a weak link and the browser's
+    ~6 connections per host are already shared with the artwork loader.
+
+    Four things here are not free choices:
+
+    - **Metered after the equaliser, after the volume, and after the
+      clamp**, so a flat meter means silence reaching the device rather
+      than a signal the fader is holding down. The clip count is the one
+      exception: it is taken *before* the clamp, the only place the
+      overflow still exists. Ten bands at +12 dB put a square wave about
+      9x over full scale and the clamp hides every bit of it, so without
+      the count the only symptom of too much preamp is that it sounds bad.
+    - **Nothing zeroes the values when playback stops** — the loop simply
+      stops writing them. A frame carries the time it was written and stops
+      being believed after 300 ms, which covers pause, stop, the gap
+      between tracks and a wedged device with one mechanism. That timestamp
+      cannot use zero to mean "never written": zero is also what a frame
+      published inside the first millisecond stores, and then a meter that
+      is running reads as one that never started.
+    - **Peak holds with `>=`, not `>`.** Instant attack and a 1.2 s
+      release, so a transient is still on screen at the next poll whatever
+      rate the page polls at — and a buffer whose peak merely *ties* the
+      one being held must not start the decay, or a signal pinned at full
+      scale reads 0.96 and wanders instead of sitting at 1.
+    - **Non-finite values are caught on the way out.** One NaN sample stays
+      in the smoother for good, and serde writes f32 NaN as JSON `null`,
+      which the page draws as a blank meter with nothing to say why. Same
+      hazard as the equaliser's NaN check, a different door.
+
+    The dB mapping belongs to the page, not the daemon: `/api/levels`
+    reports linear amplitude and the bar spends its travel over 60 dB,
+    because linear amplitude puts nearly all of the bar in the top few dB
+    and makes quiet music look like silence.
+
+    One knock-on. The transport bar grew, and the queue and equaliser
+    drawers stop at its top from a hardcoded offset — two of them, one per
+    breakpoint. They now follow `--np-h`, which a `ResizeObserver` keeps in
+    step with the bar's real height, rather than a third number to keep
+    correct by hand.
+
 ## Conventions
 
 - Comments explain *why*, not what. The non-obvious constraints above are
@@ -338,12 +385,15 @@ Each of these cost real debugging. They look arbitrary; they aren't.
 
 ## Testing
 
-`cargo test` runs the equaliser tests in `eq_tests` and nothing else. They
-are there because whether a band boosts what it should, by how much, is a
-measurement rather than something that can be read off the code — they
-drive signals through the filters and check the answer, and they need no
-Plex server and no audio device. A change to the filters should be made to
-answer to them.
+`cargo test` runs the equaliser tests in `eq_tests`, the meter tests in
+`meter_tests`, and nothing else. Both are there for the same reason:
+whether a band boosts what it should, or what the meter reads for a given
+signal, is a measurement rather than something that can be read off the
+code. They drive signals through the real code and check the answer —
+`meter_tests` goes through `fill_samples` itself, so the channel binning,
+the volume law and the clip count are covered along with the ballistics —
+and they need no Plex server and no audio device. A change to the filters
+or to the meter should be made to answer to them.
 
 Everything else is still manual: meaningful tests elsewhere would mean
 faking a Plex server, worth doing if you're touching the Plex API layer
@@ -368,6 +418,14 @@ much. Checks that catch most regressions:
   Flat and confirm it goes back. Leave it on across a track change and over
   a station, which build their filters separately. The faders are vertical
   via `writing-mode`, so check on a phone as well that up is louder.
+- Play something and watch the meter in the transport bar: two bars that
+  move apart from each other, a peak tick ahead of each, and nothing left
+  standing a moment after playback stops. Leave it across a track change
+  and over a station — they are separate loops through the same function.
+- Raise the equaliser preamp until the clip dot lights, then drop it and
+  confirm it goes out. It is the only sign the clamp is doing anything.
+- Open the queue and equaliser drawers on a phone and confirm neither
+  overlaps the transport bar (regression test for `--np-h`).
 - Search, and browse by album and by song title, on a library big enough to
   be slow (thousands of tracks).
 - With nothing playing, start a song from the phone — it must start, not

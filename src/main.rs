@@ -3,6 +3,7 @@ mod audio;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::mpsc as std_mpsc;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use uuid::Uuid;
@@ -1736,6 +1737,13 @@ impl Equalizer {
         }
     }
 
+    // How many channels are interleaved in what it is filtering.
+    // `fill_samples` needs this, and `phase`, to tell the meter which bar a
+    // sample belongs to.
+    fn channels(&self) -> usize {
+        self.chains.len()
+    }
+
     #[inline]
     fn process(&mut self, s: f32) -> f32 {
         let ch = self.phase;
@@ -1754,23 +1762,198 @@ impl Equalizer {
     }
 }
 
-// Pulls up to `buf.len()` samples from `source`, applies volume, and
-// returns how many it got. Fewer than `buf.len()` means the source ran
-// out: a track that ended, or a station that stopped sending.
+// ---------- Output metering ----------
+
+// How long a published frame stays believable. The audio loop writes one
+// per buffer — about 46 ms at 44.1 kHz — so anything older than this means
+// it has stopped writing altogether: paused, stopped, between tracks, or a
+// wedged device. Without the check the meter freezes at whatever the last
+// buffer happened to contain, which reads as a player still going.
+const LEVELS_STALE_MS: u64 = 300;
+
+// A needle's worth of integration: long enough that the bar reads as the
+// music's level rather than its waveform, short enough to follow a drum.
+const METER_RMS_TAU: f32 = 0.15;
+// Peak hold falls slowly, so a transient is still on screen at the next
+// poll whatever rate the page happens to be polling at. Nothing here
+// assumes the reader and the writer run at the same speed.
+const METER_PEAK_TAU: f32 = 1.2;
+
+// The output meter, published for the web UI.
+//
+// Deliberately *not* a field of `PlayerStatus`. `generation` wakes every
+// companion long-poll at once, so a value that changes twenty times a
+// second would have every Plex controller on the LAN re-polling at that
+// rate to learn something none of them can draw. This gets its own
+// endpoint and its own reader.
+//
+// Relaxed ordering throughout: one writer, readers that only draw the
+// numbers, and nothing here guarding anything else. A reader that catches
+// left from one buffer and right from the next is off by 46 ms on one bar.
+struct Levels {
+    // Monotonic base for `at_ms`. A Pi has no RTC and NTP steps the clock
+    // once it finds a server, so wall time is not safe to subtract here.
+    start: std::time::Instant,
+    rms_l: AtomicU32,
+    rms_r: AtomicU32,
+    peak_l: AtomicU32,
+    peak_r: AtomicU32,
+    // Monotonic count of samples the clamp had to cut, so a reader polling
+    // slower than the loop writes still learns that clipping happened and
+    // not merely whether it is happening at the instant it asked.
+    clips: AtomicU64,
+    channels: AtomicU32,
+    // Millis since `start`, or NEVER. It cannot use zero for "nothing has
+    // been published", because zero is also what a frame written inside the
+    // first millisecond stores, and then a meter that is running reads as
+    // one that never started.
+    at_ms: AtomicU64,
+}
+
+// 584 million years of milliseconds, so it cannot collide with a real one.
+const LEVELS_NEVER: u64 = u64::MAX;
+
+#[derive(Serialize)]
+struct LevelsOut {
+    rms: [f32; 2],
+    peak: [f32; 2],
+    clips: u64,
+    channels: u32,
+    live: bool,
+}
+
+impl Levels {
+    fn new() -> Self {
+        Self {
+            start: std::time::Instant::now(),
+            rms_l: AtomicU32::new(0),
+            rms_r: AtomicU32::new(0),
+            peak_l: AtomicU32::new(0),
+            peak_r: AtomicU32::new(0),
+            clips: AtomicU64::new(0),
+            channels: AtomicU32::new(0),
+            at_ms: AtomicU64::new(LEVELS_NEVER),
+        }
+    }
+
+    fn read(&self) -> LevelsOut {
+        let at = self.at_ms.load(Ordering::Relaxed);
+        let now = self.start.elapsed().as_millis() as u64;
+        // Order matters: NEVER would otherwise saturate to an age of zero
+        // and read as the freshest frame there has ever been.
+        let live = at != LEVELS_NEVER && now.saturating_sub(at) < LEVELS_STALE_MS;
+        // Non-finite is checked for here rather than trusted away: one NaN
+        // sample out of a decoder would otherwise reach serde, which writes
+        // f32 NaN as JSON `null`, and the page would draw nothing at all
+        // with no indication why.
+        let v = |a: &AtomicU32| {
+            let x = f32::from_bits(a.load(Ordering::Relaxed));
+            if live && x.is_finite() {
+                x.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        LevelsOut {
+            rms: [v(&self.rms_l), v(&self.rms_r)],
+            peak: [v(&self.peak_l), v(&self.peak_r)],
+            clips: self.clips.load(Ordering::Relaxed),
+            channels: self.channels.load(Ordering::Relaxed),
+            live,
+        }
+    }
+}
+
+// Per-device meter state. Built beside the equaliser and for the same
+// reason: the ballistics are given in seconds and the loop counts samples,
+// so they need whatever rate the device actually agreed to.
+struct Meter {
+    out: Arc<Levels>,
+    rate: f32,
+    // Smoothed, in the order the bars are drawn. A mono source fills only
+    // the first; the page is told the channel count and draws one bar.
+    rms: [f32; 2],
+    peak: [f32; 2],
+}
+
+impl Meter {
+    fn new(out: Arc<Levels>, rate: u32, channels: u16) -> Self {
+        out.channels.store(channels.max(1) as u32, Ordering::Relaxed);
+        Self {
+            out,
+            rate: rate.max(1) as f32,
+            rms: [0.0; 2],
+            peak: [0.0; 2],
+        }
+    }
+
+    // `sum_sq` and `peak` describe what was written to the device, `frames`
+    // is how many samples landed in each bin, and `clips` is how many the
+    // clamp had to cut.
+    fn publish(&mut self, sum_sq: [f32; 2], peak: [f32; 2], frames: [usize; 2], clips: u64) {
+        if frames[0] == 0 && frames[1] == 0 {
+            return;
+        }
+        for i in 0..2 {
+            if frames[i] == 0 {
+                continue;
+            }
+            let dt = frames[i] as f32 / self.rate;
+            let target = (sum_sq[i] / frames[i] as f32).sqrt();
+            let a = (-dt / METER_RMS_TAU).exp();
+            self.rms[i] = a * self.rms[i] + (1.0 - a) * target;
+            // Instant attack, slow release: a meter that smoothed its way up
+            // to a peak would never show a short one. The comparison is `>=`
+            // so that a signal pinned at full scale holds there instead of
+            // decaying a step on every buffer that fails to beat it.
+            if peak[i] >= self.peak[i] {
+                self.peak[i] = peak[i];
+            } else {
+                self.peak[i] *= (-dt / METER_PEAK_TAU).exp();
+            }
+        }
+        self.out.rms_l.store(self.rms[0].to_bits(), Ordering::Relaxed);
+        self.out.rms_r.store(self.rms[1].to_bits(), Ordering::Relaxed);
+        self.out.peak_l.store(self.peak[0].to_bits(), Ordering::Relaxed);
+        self.out.peak_r.store(self.peak[1].to_bits(), Ordering::Relaxed);
+        if clips > 0 {
+            self.out.clips.fetch_add(clips, Ordering::Relaxed);
+        }
+        self.out
+            .at_ms
+            .store(self.out.start.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+}
+
+// Pulls up to `buf.len()` samples from `source`, applies volume, meters the
+// result, and returns how many it got. Fewer than `buf.len()` means the
+// source ran out: a track that ended, or a station that stopped sending.
 //
 // Both playback paths go through here so that whatever is done per sample
 // cannot end up applied to only one of them — a station and a library
-// track get the same equaliser, and a loudness gain would go here too.
+// track get the same equaliser and the same meter, and a loudness gain
+// would go here too.
 fn fill_samples(
     source: &mut Box<dyn Iterator<Item = f32>>,
     buf: &mut [i16],
     volume: u8,
     eq: &mut Equalizer,
+    meter: &mut Meter,
 ) -> usize {
     // Squared, so the fader's travel maps closer to perceived loudness
     // than a linear one would.
     let v = volume as f32 / 100.0;
     let gain = v * v;
+    // Which channel the next sample belongs to. Taken from the equaliser
+    // rather than assumed to be zero, because a buffer need not end on a
+    // frame boundary: a source that runs out mid-frame leaves the next one
+    // starting half way through.
+    let nch = eq.channels().max(1);
+    let mut ch = eq.phase % nch;
+    let mut sum_sq = [0f32; 2];
+    let mut peak = [0f32; 2];
+    let mut frames = [0usize; 2];
+    let mut clips = 0u64;
     let mut n = 0;
     while n < buf.len() {
         match source.next() {
@@ -1779,13 +1962,38 @@ fn fill_samples(
                 // does not change what the curve does, and the clamp stays
                 // the last thing that happens. A boosted band at full volume
                 // is the combination that clips; the preamp is the answer.
-                let s = eq.process(s);
-                buf[n] = ((s * gain).clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+                let s = eq.process(s) * gain;
+                // Counted before the clamp, which is the only place the
+                // overflow is still visible: ten bands at +12 dB put a square
+                // wave about 9x over full scale and the clamp hides every bit
+                // of it. This is the feedback that makes the preamp usable.
+                if !(-1.0..=1.0).contains(&s) {
+                    clips += 1;
+                }
+                let s = s.clamp(-1.0, 1.0);
+                // Metered after everything, so a flat meter means silence on
+                // the wire rather than a signal the fader is holding down.
+                // Channels past the second share the second bar; nothing here
+                // opens more than two, and a meter is not worth a Vec in the
+                // audio loop to be exact about a case that does not arise.
+                let m = ch.min(1);
+                let a = s.abs();
+                if a > peak[m] {
+                    peak[m] = a;
+                }
+                sum_sq[m] += s * s;
+                frames[m] += 1;
+                ch += 1;
+                if ch >= nch {
+                    ch = 0;
+                }
+                buf[n] = (s * i16::MAX as f32) as i16;
                 n += 1;
             }
             None => break,
         }
     }
+    meter.publish(sum_sq, peak, frames, clips);
     n
 }
 
@@ -1843,7 +2051,11 @@ enum TrackOutcome {
     Requeued,
 }
 
-fn spawn_player_thread(status: SharedStatus, eq: EqSettings) -> std_mpsc::Sender<PlayerCmd> {
+fn spawn_player_thread(
+    status: SharedStatus,
+    eq: EqSettings,
+    levels: Arc<Levels>,
+) -> std_mpsc::Sender<PlayerCmd> {
     use rodio::Source;
 
     let (tx, rx) = std_mpsc::channel::<PlayerCmd>();
@@ -1930,6 +2142,7 @@ fn spawn_player_thread(status: SharedStatus, eq: EqSettings) -> std_mpsc::Sender
                     };
 
                 let mut eq = Equalizer::new(eq_settings.clone(), out_rate, out_channels);
+                let mut meter = Meter::new(levels.clone(), out_rate, out_channels);
                 let mut buf = [0i16; 4096];
                 let mut held = false;
                 let mut next_queue: Option<PlayerCmd> = None;
@@ -1996,7 +2209,7 @@ fn spawn_player_thread(status: SharedStatus, eq: EqSettings) -> std_mpsc::Sender
                         std::thread::sleep(Duration::from_millis(20));
                         continue 'radio;
                     }
-                    let n = fill_samples(&mut source, &mut buf, volume, &mut eq);
+                    let n = fill_samples(&mut source, &mut buf, volume, &mut eq, &mut meter);
                     if n == 0 {
                         // Ended on its own, or went quiet past the stall
                         // deadline. Either way the listener is owed an
@@ -2234,6 +2447,7 @@ fn spawn_player_thread(status: SharedStatus, eq: EqSettings) -> std_mpsc::Sender
             pending_seek_ms = 0;
 
             let mut eq = Equalizer::new(eq_settings.clone(), out_rate, out_channels);
+            let mut meter = Meter::new(levels.clone(), out_rate, out_channels);
             let mut buf = [0i16; 4096];
             let mut writes_since_status = 0u32;
 
@@ -2390,7 +2604,7 @@ fn spawn_player_thread(status: SharedStatus, eq: EqSettings) -> std_mpsc::Sender
                     continue 'track;
                 }
 
-                let n = fill_samples(&mut source, &mut buf, volume, &mut eq);
+                let n = fill_samples(&mut source, &mut buf, volume, &mut eq, &mut meter);
                 if n == 0 {
                     break 'track TrackOutcome::Ended;
                 }
@@ -2692,6 +2906,27 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
   #np .meta .a { color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   #np .center { display: flex; flex-direction: column; align-items: center; gap: 6px; min-width: 320px; }
   #np .ctl { display: flex; align-items: center; gap: 18px; }
+  /* Output meter. The gradient is on the track, which is always full width,
+     and the mask covers what the level does not reach — so a given colour
+     means a given level wherever the bar happens to end. A gradient on an
+     element whose width changes slides its own colours around instead. */
+  #np .vu { display: flex; align-items: center; gap: 8px; width: 100%; }
+  #np .vu-bars { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+  #np .vu-track {
+    position: relative; height: 4px; border-radius: 2px; overflow: hidden;
+    background: linear-gradient(90deg, var(--accent) 0%, var(--accent) 62%, #ffd166 82%, #ff4d4d 100%);
+  }
+  #np .vu-mask { position: absolute; top: 0; bottom: 0; right: 0; left: 0; background: #333; transition: left 90ms linear; }
+  #np .vu-pk {
+    position: absolute; top: 0; bottom: 0; left: 0; width: 2px;
+    background: var(--text); opacity: .8; transform: translateX(-100%);
+    transition: left 90ms linear;
+  }
+  /* Lit when the clamp has had to cut samples. Ten bands at +12 dB put a
+     square wave about 9x over full scale, and the clamp hides all of it, so
+     without this the only symptom of too much preamp is that it sounds bad. */
+  #np .vu-clip { flex: none; width: 7px; height: 7px; border-radius: 50%; background: #333; transition: background 120ms linear; }
+  #np .vu-clip.on { background: #ff4d4d; }
   .ib {
     background: none; border: 0; color: var(--text); cursor: pointer; padding: 4px;
     display: inline-flex; align-items: center; justify-content: center;
@@ -2720,7 +2955,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
   /* Queue drawer */
   #qd {
-    position: fixed; top: 0; right: 0; bottom: 92px; width: 360px; max-width: 100%;
+    position: fixed; top: 0; right: 0; bottom: var(--np-h, 92px); width: 360px; max-width: 100%;
     background: var(--panel); border-left: 1px solid #2a2a2e; z-index: 9;
     transform: translateX(100%); transition: transform .2s ease;
     display: flex; flex-direction: column;
@@ -2744,7 +2979,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
 
   /* Equalizer drawer */
   #eqd {
-    position: fixed; top: 0; right: 0; bottom: 92px; width: 360px; max-width: 100%;
+    position: fixed; top: 0; right: 0; bottom: var(--np-h, 92px); width: 360px; max-width: 100%;
     background: var(--panel); border-left: 1px solid #2a2a2e; z-index: 9;
     transform: translateX(100%); transition: transform .2s ease;
     display: flex; flex-direction: column;
@@ -2791,7 +3026,7 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
     #crumbs > * { flex: none; }
     #crumbs::-webkit-scrollbar { display: none; }
     #np { grid-template-columns: 1fr; }
-    #qd, #eqd { bottom: 150px; }
+    #qd, #eqd { bottom: var(--np-h, 150px); }
     #np .center { min-width: 0; }
     #np .right { display: none; }
     .hero { flex-direction: column; align-items: flex-start; }
@@ -2874,6 +3109,13 @@ const INDEX_HTML: &str = r#"<!DOCTYPE html>
       <button class="ib" id="qbtn" onclick="toggleQueue()" title="Queue">
         <svg viewBox="0 0 24 24"><path d="M3 6h12v2H3zm0 5h12v2H3zm0 5h8v2H3zm14-6v6.3a2.5 2.5 0 1 0 2 2.45V12h3v-2h-5z"/></svg>
       </button>
+    </div>
+    <div class="vu" id="np-vu" aria-hidden="true">
+      <div class="vu-bars">
+        <div class="vu-track"><div class="vu-mask" id="vu-m0"></div><div class="vu-pk" id="vu-p0"></div></div>
+        <div class="vu-track" id="vu-t1"><div class="vu-mask" id="vu-m1"></div><div class="vu-pk" id="vu-p1"></div></div>
+      </div>
+      <div class="vu-clip" id="vu-clip" title="Clipping - lower the equalizer preamp"></div>
     </div>
     <div class="prog">
       <span id="np-pos">0:00</span>
@@ -3863,6 +4105,64 @@ async function poll() {
   } catch (e) {}
 }
 
+// ---------- Output meter ----------
+//
+// Its own poll, several times a second. /api/status runs at 1 Hz, and
+// `generation` -- which is what lets that poll skip re-sending everything --
+// also wakes every companion long-poll, so putting levels there would have
+// each Plex controller on the LAN re-polling at meter rate for something
+// none of them can draw.
+//
+// Self-scheduling rather than setInterval: on a weak link a fixed timer
+// stacks requests behind each other, and the browser's ~6 connections per
+// host are already shared with the artwork loader.
+const VU_MS = 90;
+let vuClips = -1, vuClipAt = 0;
+
+// Sixty dB of travel. Linear amplitude spends nearly the whole bar in the
+// top few dB, which makes quiet music look like silence.
+const vuPct = (x) => {
+  if (!(x > 0)) return 0;
+  const db = 20 * Math.log10(x);
+  return Math.max(0, Math.min(100, (db + 60) * (100 / 60)));
+};
+
+function paintVu(d) {
+  $("vu-t1").style.display = d.channels === 1 ? "none" : "";
+  for (let i = 0; i < 2; i++) {
+    $("vu-m" + i).style.left = vuPct(d.rms[i]) + "%";
+    $("vu-p" + i).style.left = vuPct(d.peak[i]) + "%";
+  }
+  // The count only rises, so any increase means the clamp cut something
+  // since the last poll however slowly the page is polling. It starts at -1
+  // so that clipping from before the page opened is adopted in silence,
+  // the same way a notice already waiting in the status is.
+  if (vuClips >= 0 && d.clips > vuClips) vuClipAt = Date.now();
+  vuClips = d.clips;
+  $("vu-clip").classList.toggle("on", Date.now() - vuClipAt < 1200);
+}
+
+// A station reports `stopped` on purpose -- it lives apart from the state
+// and the queue -- so it has to be asked after separately.
+const vuActive = () => !document.hidden && !!last && (last.state === "playing" || !!last.radio);
+
+async function vuLoop() {
+  const on = vuActive();
+  if (on) {
+    try { paintVu(await (await fetch("/api/levels")).json()); } catch (e) {}
+  } else {
+    // Let the bars fall to rest rather than freeze at the last frame.
+    paintVu({ rms: [0, 0], peak: [0, 0], clips: vuClips, channels: 2, live: false });
+  }
+  setTimeout(vuLoop, on ? VU_MS : 400);
+}
+
+// The drawers stop at the top of the transport bar, whose height depends on
+// what is in it -- the meter changed it. Published as a custom property so
+// those offsets follow the bar rather than being numbers to keep in step
+// with it by hand.
+const npHeight = () => document.documentElement.style.setProperty("--np-h", $("np").offsetHeight + "px");
+
 // The footer artwork is a fixed element, so it gets its fallback once rather
 // than through art(): a station logo that 404s, or a thumb PMS no longer has,
 // would otherwise leave an empty frame where the placeholder should be.
@@ -3874,6 +4174,8 @@ $("np-art").onerror = () => {
 $("home").onclick = () => { if (npvOpen) toggleNowPlaying(); leaveSearch(); };
 showSections();
 poll(); setInterval(poll, 1000); setInterval(paint, 250);
+npHeight(); new ResizeObserver(npHeight).observe($("np"));
+vuLoop();
 </script>
 </body>
 </html>"#;
@@ -3902,6 +4204,9 @@ struct AppState {
     queue_source: Arc<Mutex<(String, String)>>,
     // What the user has chosen, mirrored to settings.json on every change.
     settings: Arc<Mutex<Settings>>,
+    // The output meter, read by its own endpoint at its own rate. See
+    // `Levels` for why it is not part of the status.
+    levels: Arc<Levels>,
 }
 
 // Raw PMS JSON for library listings, cached briefly. Passing the bytes
@@ -5446,6 +5751,13 @@ async fn status_handler(
     Json(s.clone()).into_response()
 }
 
+// GET /api/levels — the output meter. Its own endpoint rather than a field
+// of the status, because the page reads it several times a second and
+// `generation` is shared with every companion controller on the LAN.
+async fn levels_handler(State(state): State<AppState>) -> Json<LevelsOut> {
+    Json(state.levels.read())
+}
+
 // Album art proxy: the browser has no Plex token, so images are fetched
 // server-side through PMS's photo transcoder (which also resizes them).
 async fn thumb_handler(
@@ -6113,7 +6425,8 @@ async fn main() -> anyhow::Result<()> {
         eq: settings.eq.clone(),
         ..Default::default()
     }));
-    let player_tx = spawn_player_thread(status.clone(), settings.eq.clone());
+    let levels = Arc::new(Levels::new());
+    let player_tx = spawn_player_thread(status.clone(), settings.eq.clone(), levels.clone());
 
     let state = AppState {
         client,
@@ -6132,6 +6445,7 @@ async fn main() -> anyhow::Result<()> {
         listing_cache: Arc::new(Mutex::new(ListingCache::default())),
         queue_source: Arc::new(Mutex::new((cfg.server_url.clone(), cfg.token.clone()))),
         settings: Arc::new(Mutex::new(settings)),
+        levels,
     };
 
     spawn_timeline_reporter(&state);
@@ -6178,6 +6492,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/api/queue/add", post(queue_add_handler))
         .route("/api/queue/remove", post(queue_remove_handler))
         .route("/api/status", get(status_handler))
+        .route("/api/levels", get(levels_handler))
         .route("/api/thumb", get(thumb_handler))
         .with_state(state);
 
@@ -6186,6 +6501,191 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod meter_tests {
+    //! Same reason as `eq_tests`: what the meter reads for a given signal is
+    //! a measurement, not something the code can be inspected for. These
+    //! drive real buffers through `fill_samples` -- so the channel binning,
+    //! the volume law and the clip count are covered along with the
+    //! ballistics -- and need no Plex server and no audio device.
+
+    use super::*;
+
+    // Interleaved stereo, one tone, a different amplitude per channel.
+    fn stereo_sine(rate: u32, secs: f32, freq: f32, amp_l: f32, amp_r: f32) -> Vec<f32> {
+        let frames = (rate as f32 * secs) as usize;
+        let mut v = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let t = i as f32 / rate as f32;
+            let x = (2.0 * std::f32::consts::PI * freq * t).sin();
+            v.push(x * amp_l);
+            v.push(x * amp_r);
+        }
+        v
+    }
+
+    // Runs a whole signal through the real sample loop, a buffer at a time,
+    // with the equaliser off so what is measured is the meter.
+    fn run_sized(src: Vec<f32>, volume: u8, rate: u32, channels: u16, bufsz: usize) -> Arc<Levels> {
+        let levels = Arc::new(Levels::new());
+        let mut eq = Equalizer::new(EqSettings::default(), rate, channels);
+        let mut meter = Meter::new(levels.clone(), rate, channels);
+        let mut it: Box<dyn Iterator<Item = f32>> = Box::new(src.into_iter());
+        let mut buf = vec![0i16; bufsz];
+        while fill_samples(&mut it, &mut buf, volume, &mut eq, &mut meter) == bufsz {}
+        levels
+    }
+
+    fn run(src: Vec<f32>, volume: u8, rate: u32, channels: u16) -> Arc<Levels> {
+        run_sized(src, volume, rate, channels, 4096)
+    }
+
+    #[test]
+    fn a_full_scale_tone_reads_minus_three_db() {
+        // RMS of a sine is 1/sqrt(2) of its peak, which is what a meter
+        // should say -- not 1.0, and not the 0.636 of a rectified average.
+        let l = run(stereo_sine(44100, 2.0, 440.0, 1.0, 1.0), 100, 44100, 2).read();
+        assert!(
+            (l.rms[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 0.02,
+            "rms {:?}",
+            l.rms
+        );
+        // Within a sample of full scale -- a sine sampled at discrete points
+        // does not land exactly on its own maximum.
+        assert!((l.peak[0] - 1.0).abs() < 0.001, "peak {:?}", l.peak);
+        assert!(l.live);
+    }
+
+    #[test]
+    fn the_meter_reads_what_the_volume_leaves() {
+        // The fader is squared, so half travel is a quarter of the signal.
+        // Metering before the gain would make a flat meter mean nothing
+        // about whether the speakers are getting anything.
+        let l = run(stereo_sine(44100, 2.0, 440.0, 1.0, 1.0), 50, 44100, 2).read();
+        let want = std::f32::consts::FRAC_1_SQRT_2 * 0.25;
+        assert!((l.rms[0] - want).abs() < 0.01, "rms {:?} want {want}", l.rms);
+    }
+
+    #[test]
+    fn silence_reads_zero() {
+        let l = run(vec![0.0; 44100 * 2], 100, 44100, 2).read();
+        assert_eq!((l.rms, l.peak), ([0.0, 0.0], [0.0, 0.0]));
+    }
+
+    #[test]
+    fn the_channels_are_metered_apart() {
+        let l = run(stereo_sine(44100, 2.0, 440.0, 1.0, 0.0), 100, 44100, 2).read();
+        assert!(l.rms[0] > 0.6, "left {:?}", l.rms);
+        assert_eq!(l.rms[1], 0.0, "right {:?}", l.rms);
+        assert_eq!(l.channels, 2);
+    }
+
+    #[test]
+    fn a_mono_source_fills_one_bar() {
+        let l = run(vec![1.0; 44100], 100, 44100, 1).read();
+        assert_eq!(l.channels, 1);
+        assert!(l.rms[0] > 0.9, "{:?}", l.rms);
+        assert_eq!(l.rms[1], 0.0, "{:?}", l.rms);
+    }
+
+    #[test]
+    fn the_channel_split_survives_a_buffer_that_ends_mid_frame() {
+        // An odd buffer length leaves the next one starting half way through
+        // a frame. The phase comes from the equaliser for that reason; reset
+        // it per buffer and the two channels swap every time.
+        // A full second, since the bar integrates over 150 ms and a shorter
+        // run measures the smoother settling rather than the split.
+        let mut src = Vec::new();
+        for _ in 0..44100 {
+            src.push(1.0);
+            src.push(0.0);
+        }
+        let l = run_sized(src, 100, 44100, 2, 5).read();
+        assert!(l.rms[0] > 0.9, "left {:?}", l.rms);
+        assert_eq!(l.rms[1], 0.0, "right {:?}", l.rms);
+    }
+
+    #[test]
+    fn clipping_is_counted_before_the_clamp_hides_it() {
+        // Every sample is over full scale, and the clamp makes all of them
+        // look like exactly full scale.
+        let l = run(vec![2.0; 1000], 100, 44100, 1).read();
+        assert_eq!(l.clips, 1000);
+        // Exactly full scale: the clamp produces a true 1.0 every sample, and
+        // the hold must stay there rather than decaying a step on each buffer
+        // whose peak only ties the one already held.
+        assert_eq!(l.peak[0], 1.0, "{:?}", l.peak);
+        // Full scale itself is not clipping.
+        let l = run(vec![1.0; 1000], 100, 44100, 1).read();
+        assert_eq!(l.clips, 0);
+        // Neither is a loud signal the fader has brought back inside.
+        let l = run(vec![2.0; 1000], 50, 44100, 1).read();
+        assert_eq!(l.clips, 0);
+    }
+
+    #[test]
+    fn a_transient_is_still_on_screen_after_a_poll_or_two() {
+        // Instant attack, slow release: a peak that decayed with the music
+        // would be gone before any poll rate could catch it.
+        let rate = 44100;
+        let mut src = vec![1.0f32];
+        src.extend(std::iter::repeat_n(0.0, rate as usize)); // one second
+        let levels = Arc::new(Levels::new());
+        let mut eq = Equalizer::new(EqSettings::default(), rate, 1);
+        let mut meter = Meter::new(levels.clone(), rate, 1);
+        let mut it: Box<dyn Iterator<Item = f32>> = Box::new(src.into_iter());
+        let mut buf = vec![0i16; 4096];
+
+        fill_samples(&mut it, &mut buf, 100, &mut eq, &mut meter);
+        assert!((levels.read().peak[0] - 1.0).abs() < 0.001, "attack is not instant");
+
+        // Three more buffers is about 0.28 s at this rate.
+        for _ in 0..3 {
+            fill_samples(&mut it, &mut buf, 100, &mut eq, &mut meter);
+        }
+        let held = levels.read().peak[0];
+        assert!(held > 0.7, "peak fell too fast: {held}");
+
+        // ...and it does eventually fall rather than sticking.
+        while fill_samples(&mut it, &mut buf, 100, &mut eq, &mut meter) == buf.len() {}
+        let later = levels.read().peak[0];
+        assert!(later < held * 0.7, "peak did not fall: {held} -> {later}");
+    }
+
+    #[test]
+    fn one_nan_sample_does_not_reach_the_wire() {
+        // A NaN in the stream makes the smoothed value NaN for good, and
+        // serde writes f32 NaN as JSON `null` -- which the page reads back as
+        // a blank meter with nothing to say why. Caught on the way out.
+        let l = run(vec![f32::NAN; 64], 100, 44100, 1).read();
+        assert!(l.rms.iter().chain(l.peak.iter()).all(|v| v.is_finite()));
+        let json = serde_json::to_string(&l).unwrap();
+        assert!(!json.contains("null"), "{json}");
+    }
+
+    #[test]
+    fn a_frame_stops_being_believed_once_it_is_old() {
+        // Nothing zeroes the published values when playback stops -- the loop
+        // simply stops writing them. Without the age check the meter would
+        // sit at whatever the last buffer held and read as a player still
+        // going.
+        let levels = run(vec![1.0; 8192], 100, 44100, 1);
+        assert!(levels.read().live);
+        std::thread::sleep(Duration::from_millis(LEVELS_STALE_MS + 60));
+        let l = levels.read();
+        assert!(!l.live);
+        assert_eq!((l.rms, l.peak), ([0.0, 0.0], [0.0, 0.0]));
+    }
+
+    #[test]
+    fn nothing_is_published_before_anything_plays() {
+        let l = Levels::new().read();
+        assert!(!l.live);
+        assert_eq!(l.clips, 0);
+        assert_eq!(l.rms, [0.0, 0.0]);
+    }
 }
 
 #[cfg(test)]
