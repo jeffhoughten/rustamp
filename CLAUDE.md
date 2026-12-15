@@ -570,10 +570,13 @@ Each of these cost real debugging. They look arbitrary; they aren't.
     player (decision 2).
 
     Where a station does get through to a controller as inline metadata
-    (decision 17), this does not, because there is nothing to send: SlimProto
-    carries the track name to a player as *pixels* for a display, and this
-    player has no display. Reporting playback we cannot describe would spend
-    decision 2's blast radius for a blank screen.
+    (decision 17), this does not. SlimProto itself carries the track name to
+    a player as *pixels* for a display, and this player has no display — so
+    for a long time there was nothing to send. Decision 28 found a name after
+    all, in an HTTP header, so this is now a choice rather than an absence:
+    a name with no artist, no album and no artwork is thin stuff to spend
+    decision 2's blast radius on, and the web UI can show it without
+    spending any. Revisit if that header ever carries more.
 
     **The server's volume applies only while the server is the thing
     playing.** This one was learned the hard way. Music Assistant sends
@@ -611,6 +614,51 @@ Each of these cost real debugging. They look arbitrary; they aren't.
     act on. The web UI's own transport *is* wired through to this mode,
     which is coherent rather than sloppy — pausing locally freezes
     `elapsed_ms`, so the server's view follows.
+
+28. **Music Assistant's track name arrives in an HTTP response header, and
+    that is the only place it exists as text.** Four channels were checked
+    against MA's own source before settling on this one:
+
+    - **SlimProto itself: no.** The server keeps the metadata and renders it
+      to a framebuffer (`grfe`) for a Squeezebox's display. Reading it back
+      would be OCR.
+    - **In-band ICY (`StreamTitle`): effectively no.** MA can frame it, and
+      the request-side gate is one header we could send — but
+      `enable_icy_metadata` defaults to `disabled`, is an advanced setting,
+      `requires_reload`, and `depends_on` the playback method being
+      *continuous*; on the per-item path it additionally requires the item to
+      be radio, so a library track never gets it. A feature that needs the
+      user to find an advanced setting is not a feature.
+    - **MA's websocket API: yes, but.** Long-lived tokens exist (1 year, "for
+      external integrations") with a join-code exchange much like Plex's
+      claim flow. It would mean a websocket dependency, a second auth flow
+      with credentials in `config.json` (decision 18), another persistent
+      connection and token expiry — a subsystem, for display text.
+    - **The `icy-name` response header: yes, free.** We already parse the
+      response head to build the `RESP` frame and were throwing it away.
+
+    What makes the header work is that MA *overrides* it per item:
+    `DEFAULT_STREAM_HEADERS` sets `icy-name` to the application name, and the
+    per-item path replaces that with the queue item's name. Captured from MA
+    2.10.16: `icy-name: CHVRCHES - Violent Delights`. So on a track-by-track
+    player each track brings a fresh header, and that capture is also proof
+    of *which* path serves us — the flow path would have left it reading
+    "Music Assistant".
+
+    Which is the limit to remember: **in continuous mode this degrades to the
+    literal string "Music Assistant"**, because one stream then carries many
+    tracks and there is no second header. It is one name, not artist/album/
+    artwork, and there is no cover art anywhere in this mode.
+
+    The downloader writes it to `SlimStat::title` and the player thread reads
+    it, so the player thread stays the only writer of `PlayerStatus::slim`.
+    No coordination is needed beyond the lock: the head is parsed before any
+    audio is pushed, so by the time playback has prebuffered it is set. It is
+    published *after* the prebuffer wait for that reason — `set_slim` runs
+    before it, when the name is not there yet.
+
+    `header_value` skips the status line. "HTTP/1.0 200 OK" has no colon, but
+    a reason phrase that does would otherwise parse as a header name.
 
 ## Conventions
 
@@ -758,6 +806,10 @@ much. Checks that catch most regressions:
   - `STMu` must carry the position the track ended at, not 0. Zeroing it in
     the player's clean-up raced the event, so the server was told a track it
     had just played ended at the start.
+  - The stub sends an `icy-name` header as MA does, so the track name must
+    appear in `/api/status` under `slim.title` and in both the transport bar
+    and the now playing view. A stream without the header must leave the
+    view reading "Playing" rather than going blank.
   - The server's volume must **not** reach the player until the server is
     what is playing. Send an `audg` while idle or while a Plex track is
     going and `/api/status` must still report the volume you set; it should

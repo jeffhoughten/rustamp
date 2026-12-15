@@ -1530,6 +1530,9 @@ struct TrackInfo {
 #[derive(Clone, Serialize, Default)]
 struct SlimNow {
     paused: bool,
+    // What Music Assistant said this stream carries. See `slim::SlimStat::title`
+    // for why an HTTP response header is the only place this exists as text.
+    title: Option<String>,
 }
 
 #[derive(Clone, Serialize, Default)]
@@ -1683,6 +1686,16 @@ fn set_slim(status: &SharedStatus, now: Option<SlimNow>) {
         s.notice = None;
     }
     s.slim = now;
+    s.generation += 1;
+}
+
+fn set_slim_title(status: &SharedStatus, title: Option<String>) {
+    let mut s = status.lock().unwrap();
+    let Some(sl) = s.slim.as_mut() else { return };
+    if sl.title == title {
+        return;
+    }
+    sl.title = title;
     s.generation += 1;
 }
 
@@ -2447,7 +2460,13 @@ fn spawn_player_thread(
             // is filling. What differs is who decides when it starts and
             // stops, and that this one has an end.
             if let Some((stream, link)) = slim.take() {
-                set_slim(&status, Some(SlimNow { paused: false }));
+                set_slim(
+                    &status,
+                    Some(SlimNow {
+                        paused: false,
+                        title: None,
+                    }),
+                );
                 let volume_before_slim = volume;
                 volume = slim_volume;
                 set_volume_field(&status, volume);
@@ -2458,6 +2477,9 @@ fn spawn_player_thread(
                 {
                     std::thread::sleep(Duration::from_millis(50));
                 }
+                // Now, not before the wait: the name rides on the response
+                // head, which the downloader parses as it opens the stream.
+                set_slim_title(&status, link.stat.title.lock().unwrap().clone());
 
                 let reader = RadioReader {
                     stream: stream.clone(),
@@ -4243,18 +4265,21 @@ function npvGo(label, load) {
 function renderNowPlaying() {
   if (!npvOpen) return;
   const box = $("npv");
-  // Music Assistant tells us even less than a station does: SlimProto sends
-  // the track name as pixels for a display this player does not have.
+  // Music Assistant tells us less than a station does. SlimProto sends the
+  // track name as pixels for a display this player does not have, so the one
+  // thing there is to show comes off the stream's `icy-name` header, and
+  // there is no artwork at all.
   if (last && last.slim) {
-    const sig = "slim|" + (last.slim.paused ? "p" : "r");
+    const sl = last.slim;
+    const sig = "slim|" + (sl.paused ? "p" : "r") + "|" + (sl.title || "");
     if (sig === npvSig) return;
     npvSig = sig;
     box.innerHTML = "";
     box.appendChild(el(`<div class="cover station ph">&#9835;</div>`));
     box.appendChild(el(`<div class="info">
       <div class="sub">Music Assistant</div>
-      <h1>${last.slim.paused ? "Paused" : "Playing"}</h1>
-      <div class="meta">Use Music Assistant to choose what plays</div>
+      <h1>${esc(sl.title || (sl.paused ? "Paused" : "Playing"))}</h1>
+      <div class="meta">${sl.title && sl.paused ? "Paused" : "Use Music Assistant to choose what plays"}</div>
     </div>`));
     return;
   }
@@ -4555,9 +4580,9 @@ function paint() {
   const r = last.radio;
   // And so is Music Assistant, for the same reason.
   const sl = last.slim;
-  $("np-title").textContent = sl ? "Music Assistant"
+  $("np-title").textContent = sl ? (sl.title || "Music Assistant")
     : r ? (r.title || r.name) : (t ? t.title : "Nothing playing");
-  $("np-artist").textContent = sl ? "Playing through this player"
+  $("np-artist").textContent = sl ? (sl.title ? "Music Assistant" : "Playing through this player")
     : r ? (r.title ? r.name : "Internet radio") : (t ? (t.artist || "") : "");
   const art = sl ? "" : r ? stationIcon(r.favicon) : (t ? thumb(t.thumb, 120) : "");
   const cover = $("np-cover");

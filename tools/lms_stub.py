@@ -5,6 +5,8 @@ import socket, struct, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 AUDIO = sys.argv[1]
+# What the stub claims the stream carries, as MA's icy-name header would.
+ICY_NAME = "Stub Artist - Stub Track"
 MODE = sys.argv[2] if len(sys.argv) > 2 else "full"
 HTTP_PORT = 8097
 log_lock = threading.Lock()
@@ -23,6 +25,11 @@ class H(BaseHTTPRequestHandler):
         body = open(AUDIO, "rb").read()
         self.send_response(200)
         self.send_header("Content-Type", "audio/mpeg")
+        # Music Assistant overrides icy-name to the queue item's name on every
+        # per-item stream, and that header is the only place a SlimProto player
+        # ever sees a track name as text. Captured from MA 2.10.16 as
+        # "CHVRCHES - Violent Delights", so the stub sends the same shape.
+        self.send_header("icy-name", ICY_NAME)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)

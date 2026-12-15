@@ -145,6 +145,22 @@ pub struct SlimStat {
     pub output_fullness: AtomicU32,
     pub elapsed_ms: AtomicU64,
     pub playing: AtomicBool,
+    /// What the server says this stream carries, from the `icy-name` header
+    /// of its HTTP response.
+    ///
+    /// This is the only channel Music Assistant has for a track name that is
+    /// text. SlimProto itself sends the name as *pixels* for a Squeezebox's
+    /// display, and MA's in-band ICY titles are off by default, confined to
+    /// continuous playback and, per item, to radio. The header is none of
+    /// those things: it is set on every response, and MA overrides it to the
+    /// queue item's name, so a track-by-track player gets a fresh one per
+    /// track. Measured against MA 2.10.16: `CHVRCHES - Violent Delights`.
+    ///
+    /// Written by the downloader, read by the player thread, which is the
+    /// only writer of `PlayerStatus::slim`. The head is parsed before any
+    /// audio is pushed, so by the time playback has prebuffered this is
+    /// already set -- no coordination needed beyond the lock.
+    pub title: std::sync::Mutex<Option<String>>,
 }
 
 /// 4-byte event code then 47 bytes, which is exactly what the server unpacks.
@@ -828,6 +844,9 @@ async fn fetch_stream(
         finish(&stream);
         return;
     };
+    // Before anything else is done with the head, since this is the one place
+    // a Music Assistant track name exists as text. See SlimStat::title.
+    *stat.title.lock().unwrap() = header_value(&head[..body_at], "icy-name");
     let _ = out_tx.send(frame_to_server(b"RESP", &head[..body_at]));
     let first = &head[body_at..];
     if !first.is_empty() {
@@ -865,6 +884,25 @@ async fn fetch_stream(
         }
     }
     finish(&stream);
+}
+
+/// The value of one header in an HTTP response head, by case-insensitive
+/// name. Returns None for a header that is absent or has an empty value --
+/// a blank name is worth no more to the page than no name at all.
+pub fn header_value(head: &[u8], name: &str) -> Option<String> {
+    let text = String::from_utf8_lossy(head);
+    // Skip the status line: it is not a header, and "HTTP/1.0 200 OK" would
+    // otherwise be read as a header called "HTTP/1.0 200 OK" with no colon.
+    for line in text.lines().skip(1) {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        if k.trim().eq_ignore_ascii_case(name) {
+            let v = v.trim();
+            return if v.is_empty() { None } else { Some(v.to_string()) };
+        }
+    }
+    None
 }
 
 fn find_blank_line(buf: &[u8]) -> Option<usize> {
@@ -1115,5 +1153,69 @@ mod slim_runtime_tests {
     #[test]
     fn a_head_that_has_not_finished_arriving_is_not_split() {
         assert!(find_blank_line(b"HTTP/1.0 200 OK\r\nContent-Type: audio/flac\r\n").is_none());
+    }
+
+    /// Captured from Music Assistant 2.10.16, which is where the only textual
+    /// track name a SlimProto player ever sees comes from.
+    const MA_HEAD: &[u8] = b"HTTP/1.0 200 OK\r\n\
+        Server: Music Assistant\r\n\
+        transferMode.dlna.org: Streaming\r\n\
+        Cache-Control: no-cache\r\n\
+        Accept-Ranges: none\r\n\
+        Connection: close\r\n\
+        icy-name: CHVRCHES - Violent Delights\r\n\
+        Content-Type: audio/flac\r\n\r\n";
+
+    #[test]
+    fn the_track_name_is_read_from_the_real_response_head() {
+        assert_eq!(
+            header_value(MA_HEAD, "icy-name").as_deref(),
+            Some("CHVRCHES - Violent Delights")
+        );
+    }
+
+    #[test]
+    fn a_header_name_matches_whatever_its_case() {
+        // Nothing promises the case: MA sends it lowercase, a station or a
+        // proxy in front of one may not.
+        for name in ["icy-name", "Icy-Name", "ICY-NAME"] {
+            assert!(header_value(MA_HEAD, name).is_some(), "{name}");
+        }
+        assert_eq!(
+            header_value(b"HTTP/1.0 200 OK\r\nIcy-Name: Hello\r\n\r\n", "icy-name")
+                .as_deref(),
+            Some("Hello")
+        );
+    }
+
+    #[test]
+    fn an_absent_or_empty_header_is_none() {
+        assert_eq!(header_value(MA_HEAD, "icy-url"), None);
+        // Empty is not a name. Taken as one it would blank the title in the
+        // page, which reads as the player having lost track of itself.
+        assert_eq!(
+            header_value(b"HTTP/1.0 200 OK\r\nicy-name:   \r\n\r\n", "icy-name"),
+            None
+        );
+    }
+
+    #[test]
+    fn the_status_line_is_not_read_as_a_header() {
+        // "HTTP/1.0 200 OK" has no colon, but a status line with a reason
+        // phrase that does must not match either.
+        assert_eq!(
+            header_value(b"HTTP/1.0 200 Not: Found\r\nicy-name: Real\r\n\r\n", "http/1.0 200 not"),
+            None
+        );
+    }
+
+    #[test]
+    fn a_value_containing_a_colon_survives_whole() {
+        // Splitting on every colon rather than the first would cut this.
+        assert_eq!(
+            header_value(b"HTTP/1.0 200 OK\r\nicy-name: 10:15 Saturday Night\r\n\r\n", "icy-name")
+                .as_deref(),
+            Some("10:15 Saturday Night")
+        );
     }
 }
