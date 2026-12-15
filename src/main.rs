@@ -1599,6 +1599,143 @@ struct PlayerStatus {
     generation: u64,
 }
 
+// Artwork for whatever is playing, as a reference rather than a URL: the two
+// kinds are fetched through different proxies and only one of them can be
+// resized, so the page turns this into a URL at the size it is about to draw
+// (see `artUrl`). Asking for the size actually drawn is what keeps the
+// transport bar's thumbnail off the 600px path -- decision 21 is about that
+// link.
+#[derive(Clone, Serialize)]
+struct Art {
+    // "plex" -> a library path, resized by the server's photo transcoder.
+    // "station" -> a broadcaster URL, proxied by /api/radio/icon so the page
+    // stays on one origin.
+    kind: &'static str,
+    path: String,
+}
+
+// One shape for "what is playing", whatever is producing it.
+//
+// The three modes underneath are unchanged and remain the single source of
+// truth: `state` plus the queue for Plex, `radio` for a station, `slim` for
+// Music Assistant. They have to be -- the prefetcher, the PMS reporter and
+// `build_timeline_xml` all read them directly, and decisions 15 and 27 turn
+// on a station and a Music Assistant stream deliberately *not* appearing in
+// `state`. This is a view over them, so that everything which only wants to
+// know what is playing -- the web UI, a shell script, a Home Assistant REST
+// sensor -- reads one thing instead of branching three ways and getting the
+// precedence wrong.
+#[derive(Clone, Serialize)]
+struct NowPlaying {
+    // "queue" | "radio" | "slim". The page needs this for the one thing that
+    // genuinely differs: only a library track has a rating, lyrics, and album
+    // and artist to link to.
+    source: &'static str,
+    // The small kicker above the title in the now playing view.
+    label: &'static str,
+    title: String,
+    // The line under the title. Empty rather than absent: every mode has the
+    // slot, and the page draws nothing for an empty string anyway.
+    subtitle: String,
+    detail: Option<String>,
+    art: Option<Art>,
+    position_ms: u64,
+    // 0 where the source has no end: a station, and a Music Assistant stream
+    // whose length the server keeps to itself.
+    duration_ms: u64,
+    // Not sounding right now, for whatever reason the mode has. This is what
+    // the transport icon reads, so it follows `state` for the queue rather
+    // than `paused` -- a track that is stalled waiting for bytes is not
+    // paused, but it is not playing either.
+    paused: bool,
+    // Whether `position_ms` advances on its own between polls, which is what
+    // tells the page it may run its own clock forward from it.
+    live: bool,
+    // Whether the progress bar can be clicked. Only a queue track can seek:
+    // a station has no earlier position to go back to (decision 16) and a
+    // SlimProto stream is the server's to position, not ours.
+    seekable: bool,
+}
+
+impl PlayerStatus {
+    // Derived on the way out rather than stored. Storing it would mean a
+    // fourth copy of the same facts and a setter that could forget to keep it
+    // in step; every one of the three modes already has several.
+    //
+    // The order is the order the player thread resolves them in: a
+    // `SlimCmd::Play` breaks out of radio, and radio breaks out of the queue,
+    // so the mode checked first is the one that owns the audio device.
+    fn now_playing(&self) -> Option<NowPlaying> {
+        if let Some(sl) = &self.slim {
+            return Some(NowPlaying {
+                source: "slim",
+                label: "Music Assistant",
+                title: sl
+                    .title
+                    .clone()
+                    .unwrap_or_else(|| "Music Assistant".to_string()),
+                // One line of text is all this mode has (decision 28), so
+                // there is nothing to put here when it is the title.
+                subtitle: match sl.title {
+                    Some(_) => String::new(),
+                    None => "Use Music Assistant to choose what plays".to_string(),
+                },
+                detail: None,
+                art: None,
+                position_ms: 0,
+                // Reporting 0 rather than leaving it is the point: the page
+                // used to fall through to the *queue* track's duration here,
+                // and drew a stream as 0:00 of whatever Plex played last.
+                duration_ms: 0,
+                paused: sl.paused,
+                live: false,
+                seekable: false,
+            });
+        }
+        if let Some(r) = &self.radio {
+            return Some(NowPlaying {
+                source: "radio",
+                label: "Internet radio",
+                title: r.title.clone().unwrap_or_else(|| r.name.clone()),
+                // The station becomes the second line once it has told us a
+                // track; until then the title is the station itself and
+                // repeating it would say nothing.
+                subtitle: match r.title {
+                    Some(_) => r.name.clone(),
+                    None => String::new(),
+                },
+                detail: None,
+                art: (!r.favicon.is_empty()).then(|| Art {
+                    kind: "station",
+                    path: r.favicon.clone(),
+                }),
+                position_ms: 0,
+                duration_ms: 0,
+                paused: r.paused,
+                live: false,
+                seekable: false,
+            });
+        }
+        let t = self.queue.get(self.current_index?)?;
+        Some(NowPlaying {
+            source: "queue",
+            label: "Now playing",
+            title: t.title.clone(),
+            subtitle: t.artist.clone().unwrap_or_default(),
+            detail: t.album.clone(),
+            art: t.thumb.clone().map(|path| Art {
+                kind: "plex",
+                path,
+            }),
+            position_ms: self.position_ms,
+            duration_ms: t.duration_ms,
+            paused: self.state != "playing",
+            live: self.state == "playing",
+            seekable: true,
+        })
+    }
+}
+
 type SharedStatus = Arc<Mutex<PlayerStatus>>;
 
 fn set_status(
@@ -3645,6 +3782,11 @@ const $ = id => document.getElementById(id);
 // see /api/radio/icon.
 const stationIcon = (url) => url ? `/api/radio/icon?url=${encodeURIComponent(url)}` : "";
 const thumb = (path, size) => path ? `/api/thumb?path=${encodeURIComponent(path)}&size=${size||300}` : "";
+// NowPlaying.art is a reference, not a URL: the one place that resolves it.
+// Station logos go through the daemon's proxy and ignore the size; Plex art is
+// resized by the server's photo transcoder, and asking for the size actually
+// drawn is what keeps the transport bar off the 600px path (decision 21).
+const artUrl = (a, px) => !a ? "" : a.kind === "station" ? stationIcon(a.path) : thumb(a.path, px);
 
 // Throttled artwork loader: browsers allow ~6 connections per host, and a
 // grid of 200 covers would otherwise starve the API calls behind them.
@@ -4262,78 +4404,65 @@ function npvGo(label, load) {
   go(label, load);
 }
 
+// The queue entry behind `now`, or null when something other than the Plex
+// queue is playing. The one thing that really does differ between the modes:
+// only a library track has a rating, lyrics, and an album and artist worth
+// linking to.
+function nowTrack() {
+  const n = last && last.now;
+  return n && n.source === "queue" ? last.queue[last.current_index] : null;
+}
+
 function renderNowPlaying() {
   if (!npvOpen) return;
   const box = $("npv");
-  // Music Assistant tells us less than a station does. SlimProto sends the
-  // track name as pixels for a display this player does not have, so the one
-  // thing there is to show comes off the stream's `icy-name` header, and
-  // there is no artwork at all.
-  if (last && last.slim) {
-    const sl = last.slim;
-    const sig = "slim|" + (sl.paused ? "p" : "r") + "|" + (sl.title || "");
-    if (sig === npvSig) return;
-    npvSig = sig;
-    box.innerHTML = "";
-    box.appendChild(el(`<div class="cover station ph">&#9835;</div>`));
-    box.appendChild(el(`<div class="info">
-      <div class="sub">Music Assistant</div>
-      <h1>${esc(sl.title || (sl.paused ? "Paused" : "Playing"))}</h1>
-      <div class="meta">${sl.title && sl.paused ? "Paused" : "Use Music Assistant to choose what plays"}</div>
-    </div>`));
-    return;
-  }
-  // A station fills this view too, with what little a stream tells us.
-  if (last && last.radio) {
-    const r = last.radio;
-    const sig = "radio|" + r.name + "|" + (r.title || "");
-    if (sig === npvSig) return;
-    npvSig = sig;
-    box.innerHTML = "";
-    const icon = stationIcon(r.favicon);
-    // Same shape as the track cover below: on failure the cover itself
-    // becomes the placeholder, rather than swapping in a differently sized
-    // element. Plenty of the favicons radio-browser lists are dead links.
-    const cover = el(`<div class="cover station">${icon ? `<img src="${esc(icon)}" alt="">` : "&#9835;"}</div>`);
-    if (!icon) cover.classList.add("ph");
-    const cimg = cover.querySelector("img");
-    if (cimg) cimg.onerror = () => { cover.classList.add("ph"); cover.innerHTML = "&#9835;"; };
-    box.appendChild(cover);
-    box.appendChild(el(`<div class="info">
-      <div class="sub">Internet radio</div>
-      <h1>${esc(r.title || r.name)}</h1>
-      <div class="meta">${r.title ? "on " + esc(r.name) : ""}</div>
-    </div>`));
-    return;
-  }
-  const t = last && last.current_index !== null ? last.queue[last.current_index] : null;
-  // Re-render only when the track changes; paint() runs four times a second.
-  const sig = t ? `${t.rating_key}|${t.play_queue_item_id}` : "";
+  const n = last && last.now;
+  const t = nowTrack();
+  // Re-render only when what is playing changes; paint() runs four times a
+  // second. A track is identified by its place in the queue rather than by
+  // its text, since two tracks can share a title.
+  const sig = !n ? ""
+    : t ? `queue|${t.rating_key}|${t.play_queue_item_id}`
+        : `${n.source}|${n.title}|${n.subtitle}`;
   if (sig === npvSig) {
     // Same track, but the rating can still have changed under us.
     if (t) renderStars(t);
     return;
   }
   npvSig = sig;
-
-  if (!t) {
+  if (!n) {
     box.innerHTML = '<div class="empty">Nothing playing.</div>';
     return;
   }
+
   box.innerHTML = "";
-  const cover = el(`<div class="cover">${t.thumb ? `<img src="${thumb(t.thumb, 600)}">` : "&#9835;"}</div>`);
-  if (!t.thumb) cover.classList.add("ph");
+  // A station logo is a logo, not a cover, so it keeps its aspect ratio
+  // instead of being cropped square. Either way, on failure the cover itself
+  // becomes the placeholder rather than swapping in a differently sized
+  // element -- plenty of the favicons radio-browser lists are dead links.
+  const url = artUrl(n.art, 600);
+  const station = !!n.art && n.art.kind === "station";
+  const cover = el(`<div class="cover${station ? " station" : ""}">${url ? `<img src="${esc(url)}" alt="">` : "&#9835;"}</div>`);
+  if (!url) cover.classList.add("ph");
   const img = cover.querySelector("img");
   if (img) img.onerror = () => { cover.classList.add("ph"); cover.innerHTML = "&#9835;"; };
-
-  const info = el(`<div class="info">
-    <div class="sub">Now playing</div>
-    <h1>${esc(t.title)}</h1>
+  box.appendChild(cover);
+  box.appendChild(el(`<div class="info">
+    <div class="sub">${esc(n.label)}</div>
+    <h1>${esc(n.title)}</h1>
     <div class="meta" id="npv-artist"></div>
     <div class="meta" id="npv-album"></div>
     <div class="stars" id="npv-stars"></div>
     <div class="lyrics" id="npv-lyrics" style="display:none"></div>
-  </div>`);
+  </div>`));
+
+  if (!t) {
+    // Nothing to link to, and nothing to look up: what the mode gave us is
+    // all there is.
+    $("npv-artist").textContent = n.subtitle;
+    if (n.detail) $("npv-album").textContent = n.detail;
+    return;
+  }
 
   // Only link where we know the rating key; otherwise show plain text rather
   // than a link that goes nowhere.
@@ -4348,8 +4477,6 @@ function renderNowPlaying() {
       host.appendChild(document.createTextNode(name));
     }
   };
-  box.appendChild(cover);
-  box.appendChild(info);
   line($("npv-artist"), "by", t.artist, t.artist_rating_key,
        () => npvGo(t.artist, () => showArtist({
          ratingKey: t.artist_rating_key, title: t.artist, thumb: t.artist_thumb })));
@@ -4550,11 +4677,13 @@ function renderQueue() {
 // ---- now playing ----
 let last = null, lastAt = 0, dragging = false, npArtFailed = "", shownNotice = 0;
 function seekClick(e) {
-  if (!last || last.current_index === null) return;
+  const n = last && last.now;
+  // A station has no earlier position to go back to and a Music Assistant
+  // stream is the server's to position, so only a queue track says seekable.
+  if (!n || !n.seekable) return;
   const r = $("np-bar").getBoundingClientRect();
   const frac = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
-  const dur = last.queue[last.current_index].duration_ms || 0;
-  post(`/api/seek?ms=${Math.floor(frac * dur)}`);
+  post(`/api/seek?ms=${Math.floor(frac * (n.duration_ms || 0))}`);
 }
 function setVol(v) { post(`/api/volume?v=${v}`); }
 
@@ -4572,19 +4701,17 @@ function cycleRepeat() {
 
 function paint() {
   if (!last) return;
-  const idx = last.current_index;
-  const playing = idx !== null && last.queue.length;
-  const t = playing ? last.queue[idx] : null;
-  // Radio is its own mode: it has no queue entry, and `state` stays stopped so
-  // that Plex controllers leave us alone (decision 2).
-  const r = last.radio;
-  // And so is Music Assistant, for the same reason.
-  const sl = last.slim;
-  $("np-title").textContent = sl ? (sl.title || "Music Assistant")
-    : r ? (r.title || r.name) : (t ? t.title : "Nothing playing");
-  $("np-artist").textContent = sl ? (sl.title ? "Music Assistant" : "Playing through this player")
-    : r ? (r.title ? r.name : "Internet radio") : (t ? (t.artist || "") : "");
-  const art = sl ? "" : r ? stationIcon(r.favicon) : (t ? thumb(t.thumb, 120) : "");
+  // One shape for all three modes -- the Plex queue, a station, Music
+  // Assistant -- derived by the daemon so that the precedence between them
+  // lives in one place rather than being re-decided in every reader.
+  const n = last.now;
+  $("np-title").textContent = n ? n.title : "Nothing playing";
+  // The label when there is no second line: a station that has not sent a
+  // title yet, and a Music Assistant stream whose name is already the title,
+  // both leave the subtitle empty -- and the bar has no kicker of its own, so
+  // without this it would not say where the audio is coming from.
+  $("np-artist").textContent = n ? (n.subtitle || n.label) : "";
+  const art = n ? artUrl(n.art, 120) : "";
   const cover = $("np-cover");
   // Remembering the URL that failed matters: paint() runs four times a
   // second, and clearing a broken src without it would re-request the same
@@ -4596,12 +4723,15 @@ function paint() {
     $("np-art").removeAttribute("src");
     cover.classList.remove("has-art");
   }
-  const sounding = sl ? !sl.paused : r ? !r.paused : last.state === "playing";
+  const sounding = !!n && !n.paused;
   $("ic-play").style.display = sounding ? "none" : "";
   $("ic-pause").style.display = sounding ? "" : "none";
-  let pos = (r || sl) ? 0 : (last.position_ms || 0);
-  if (!r && last.state === "playing") pos += Date.now() - lastAt;
-  const dur = r ? 0 : (t ? t.duration_ms : 0);
+  // The daemon's position is a snapshot taken at `lastAt`. Only a queue track
+  // advances between polls, and `live` is what says so -- a station and a
+  // Music Assistant stream report no position at all.
+  let pos = n ? n.position_ms : 0;
+  if (n && n.live) pos += Date.now() - lastAt;
+  const dur = n ? n.duration_ms : 0;
   if (dur) pos = Math.min(pos, dur);
   $("np-pos").textContent = fmt(pos);
   $("np-dur").textContent = fmt(dur);
@@ -4613,7 +4743,8 @@ function paint() {
   $("sh-btn").classList.toggle("on", !!last.shuffle);
   renderNowPlaying();
   syncLyrics();
-  const rk = t ? t.rating_key : null;
+  const nt = nowTrack();
+  const rk = nt ? nt.rating_key : null;
   if (rk !== nowRatingKey) { nowRatingKey = rk; markNow(); }
 }
 
@@ -4621,7 +4752,16 @@ async function poll() {
   try {
     const gen = last ? last.generation : -1;
     const s = await (await fetch(`/api/status?gen=${gen}`)).json();
-    if (s.unchanged) { Object.assign(last, { state: s.state, position_ms: s.position_ms, volume: s.volume }); lastAt = Date.now(); return; }
+    if (s.unchanged) {
+      Object.assign(last, { state: s.state, position_ms: s.position_ms, volume: s.volume });
+      // `now` is derived from the full payload, which this reply is not, so
+      // its position has to be carried forward by hand. Only a queue track
+      // has one that moves -- it is also the only field that changes without
+      // bumping `generation`, which is why this reply exists at all.
+      if (last.now && last.now.source === "queue") last.now.position_ms = s.position_ms;
+      lastAt = Date.now();
+      return;
+    }
     const firstStatus = !last;
     last = s; lastAt = Date.now();
     // Things the player thread discovered on its own: a station that will not
@@ -4778,11 +4918,12 @@ function paintVu(d) {
 
 // Polled only while something is drawing it: the now playing view, or the
 // equalizer drawer's lamp. Eleven requests a second is real traffic on a weak
-// link, and no other view has anywhere to put a level. A station reports
-// `stopped` on purpose -- it lives apart from the state and the queue -- so
-// it has to be asked after separately.
-const vuWanted = () => !document.hidden && (npvOpen || eqOpen) && !!last &&
-                       (last.state === "playing" || !!last.radio || !!last.slim);
+// link, and no other view has anywhere to put a level. `now` is what makes
+// this one test rather than three: a station and a Music Assistant stream
+// both report `state` as stopped on purpose (decisions 15 and 27), so asking
+// `state` alone would stop metering the moment either started.
+const vuWanted = () => !document.hidden && (npvOpen || eqOpen) &&
+                       !!(last && last.now) && !last.now.paused;
 
 async function vuLoop() {
   const on = vuWanted();
@@ -6380,6 +6521,16 @@ struct LightStatus {
     unchanged: bool,
 }
 
+// The full status plus the derived view over it. Flattened, so `now` sits
+// beside the three modes it is built from rather than nesting the lot.
+#[derive(Serialize)]
+struct StatusOut<'a> {
+    #[serde(flatten)]
+    base: &'a PlayerStatus,
+    // Absent when nothing is playing, so a consumer can test one field.
+    now: Option<NowPlaying>,
+}
+
 // GET /api/status[?gen=N] — full state, or a tiny "nothing changed since
 // generation N" payload so the 1s poll stays cheap on the Pi.
 async fn status_handler(
@@ -6398,7 +6549,11 @@ async fn status_handler(
         })
         .into_response();
     }
-    Json(s.clone()).into_response()
+    Json(StatusOut {
+        now: s.now_playing(),
+        base: &s,
+    })
+    .into_response()
 }
 
 // GET /api/levels — the output meter. Its own endpoint rather than a field
@@ -7194,6 +7349,177 @@ async fn main() -> anyhow::Result<()> {
     axum::serve(listener, app).await?;
 
     Ok(())
+}
+
+// What `now_playing` makes of each mode, and the order it resolves them in.
+//
+// Worth pinning rather than reading off the code: the precedence has to match
+// the order the player thread actually hands the audio device over in, and
+// the two modes that report no position are the ones a reader is most likely
+// to get wrong -- they look like ordinary playback from outside.
+#[cfg(test)]
+mod now_tests {
+    use super::*;
+
+    fn track() -> TrackInfo {
+        TrackInfo {
+            title: "Violent Delights".to_string(),
+            artist: Some("CHVRCHES".to_string()),
+            album: Some("Screen Violence".to_string()),
+            thumb: Some("/library/metadata/1/thumb/1".to_string()),
+            duration_ms: 225_000,
+            ..Default::default()
+        }
+    }
+
+    fn with_queue() -> PlayerStatus {
+        PlayerStatus {
+            queue: vec![track()],
+            current_index: Some(0),
+            state: "playing".to_string(),
+            position_ms: 1_000,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn nothing_playing_is_nothing() {
+        assert!(PlayerStatus::default().now_playing().is_none());
+        // A queue with no current track is not playing either.
+        let mut s = with_queue();
+        s.current_index = None;
+        assert!(s.now_playing().is_none());
+    }
+
+    #[test]
+    fn a_queue_track_carries_its_own_metadata() {
+        let n = with_queue().now_playing().unwrap();
+        assert_eq!(n.source, "queue");
+        assert_eq!(n.title, "Violent Delights");
+        assert_eq!(n.subtitle, "CHVRCHES");
+        assert_eq!(n.detail.as_deref(), Some("Screen Violence"));
+        assert_eq!(n.art.unwrap().kind, "plex");
+        assert_eq!(n.position_ms, 1_000);
+        assert_eq!(n.duration_ms, 225_000);
+        assert!(n.live && n.seekable && !n.paused);
+    }
+
+    // `paused` is what the transport icon reads, so it has to mean "not
+    // sounding" rather than "the user pressed pause": a track stalled waiting
+    // for its bytes is neither playing nor paused.
+    #[test]
+    fn a_track_that_is_not_playing_is_not_live() {
+        let mut s = with_queue();
+        s.state = "stopped".to_string();
+        let n = s.now_playing().unwrap();
+        assert!(n.paused);
+        assert!(!n.live);
+    }
+
+    #[test]
+    fn a_station_reports_no_position_and_no_duration() {
+        let mut s = with_queue();
+        s.radio = Some(RadioNow {
+            name: "FIP".to_string(),
+            favicon: "https://example.com/fip.png".to_string(),
+            ..Default::default()
+        });
+        let n = s.now_playing().unwrap();
+        assert_eq!(n.source, "radio");
+        // No ICY title yet, so the station is the title and the second line
+        // would only repeat it.
+        assert_eq!(n.title, "FIP");
+        assert_eq!(n.subtitle, "");
+        assert_eq!(n.art.unwrap().kind, "station");
+        assert_eq!((n.position_ms, n.duration_ms), (0, 0));
+        assert!(!n.live && !n.seekable);
+    }
+
+    #[test]
+    fn an_icy_title_moves_the_station_down_a_line() {
+        let s = PlayerStatus {
+            radio: Some(RadioNow {
+                name: "FIP".to_string(),
+                title: Some("Ravel - Bolero".to_string()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let n = s.now_playing().unwrap();
+        assert_eq!(n.title, "Ravel - Bolero");
+        assert_eq!(n.subtitle, "FIP");
+        // Nothing to show: radio-browser lists plenty of stations with no logo.
+        assert!(n.art.is_none());
+    }
+
+    // The regression this refactor fixes: the page used to fall through to the
+    // queue track's duration while Music Assistant was playing, and drew a
+    // stream as 0:00 of whatever Plex had played last. The queue is still
+    // loaded here on purpose -- nothing clears it when the server takes over.
+    #[test]
+    fn music_assistant_outranks_the_queue_it_interrupted() {
+        let mut s = with_queue();
+        s.slim = Some(SlimNow {
+            paused: false,
+            title: Some("CHVRCHES - Violent Delights".to_string()),
+        });
+        let n = s.now_playing().unwrap();
+        assert_eq!(n.source, "slim");
+        assert_eq!(n.title, "CHVRCHES - Violent Delights");
+        assert_eq!(n.duration_ms, 0);
+        assert_eq!(n.position_ms, 0);
+        assert!(n.art.is_none());
+        assert!(!n.seekable);
+    }
+
+    // A stream with no `icy-name` header: MA in continuous mode, or a server
+    // that is not MA at all.
+    #[test]
+    fn a_nameless_stream_says_where_to_look() {
+        let s = PlayerStatus {
+            slim: Some(SlimNow {
+                paused: false,
+                title: None,
+            }),
+            ..Default::default()
+        };
+        let n = s.now_playing().unwrap();
+        assert_eq!(n.title, "Music Assistant");
+        assert!(!n.subtitle.is_empty());
+    }
+
+    // Both can be set at once -- the player thread sets `slim` on its way out
+    // of the radio loop -- and the device belongs to whichever it checks
+    // first, so the order here is not cosmetic.
+    #[test]
+    fn the_order_matches_who_owns_the_device() {
+        let mut s = with_queue();
+        s.radio = Some(RadioNow {
+            name: "FIP".to_string(),
+            ..Default::default()
+        });
+        assert_eq!(s.now_playing().unwrap().source, "radio");
+        s.slim = Some(SlimNow {
+            paused: false,
+            title: None,
+        });
+        assert_eq!(s.now_playing().unwrap().source, "slim");
+    }
+
+    // The page tests one field to decide whether anything is playing, so an
+    // absent `now` must not serialize as something truthy.
+    #[test]
+    fn nothing_playing_serializes_as_null() {
+        let s = PlayerStatus::default();
+        let out = serde_json::to_value(StatusOut {
+            now: s.now_playing(),
+            base: &s,
+        })
+        .unwrap();
+        assert!(out["now"].is_null());
+        // Flattened, not nested: `now` sits beside the modes it is built from.
+        assert!(out["state"].is_string());
+    }
 }
 
 #[cfg(test)]

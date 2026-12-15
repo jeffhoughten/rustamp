@@ -666,6 +666,55 @@ Each of these cost real debugging. They look arbitrary; they aren't.
     `header_value` skips the status line. "HTTP/1.0 200 OK" has no colon, but
     a reason phrase that does would otherwise parse as a header name.
 
+29. **"What is playing" is one derived shape, and the three modes under it
+    are untouched.** `PlayerStatus::now_playing()` answers with a
+    `NowPlaying` — source, label, title, subtitle, detail, art, position,
+    duration, paused, live, seekable — published as `now` in `/api/status`.
+
+    It is **derived on the way out, not stored**. The modes stay the single
+    source of truth, because they have to: the prefetcher, the PMS reporter
+    and `build_timeline_xml` read `state`, the queue, `radio` and `slim`
+    directly, and decisions 15 and 27 turn on a station and a Music Assistant
+    stream deliberately *not* appearing in `state`. Storing a fourth copy
+    would mean four sets of facts to keep in step and a setter that could
+    forget; each of the three already has several setters.
+
+    So this changes nothing a Plex controller sees. It is a view for the
+    readers that only want to know what is playing: the web UI, a shell
+    script, a Home Assistant REST sensor.
+
+    Four things about it are load-bearing:
+
+    - **The order is who owns the audio device**, not a preference. A
+      `SlimCmd::Play` breaks out of the radio loop and radio breaks out of the
+      queue, so `slim` is checked first and the queue last. Getting it
+      backwards would report a queue that was interrupted ten minutes ago.
+    - **A mode that has no duration must say 0 rather than leave it.** The
+      page used to fall through to the *queue* track's duration while Music
+      Assistant played — nothing clears the queue when the server takes over
+      — and drew a stream as `0:00 / 3:45` of whatever Plex had played last.
+      `music_assistant_outranks_the_queue_it_interrupted` keeps the queue
+      loaded on purpose to pin that.
+    - **`paused` means "not sounding", not "the user pressed pause".** It is
+      what the transport icon reads, so for the queue it follows `state`
+      rather than `paused`: a track stalled waiting for its bytes is neither
+      playing nor paused, and the icon must not offer to pause it. `live` is
+      the separate question of whether `position_ms` advances between polls,
+      which is what lets the page run its own clock forward.
+    - **`art` is a reference, not a URL.** The two kinds go through different
+      proxies and only one of them can be resized, so the page resolves it at
+      the size it is about to draw (`artUrl`). Emitting a finished URL would
+      mean picking one size for both the 120px transport bar and the 600px
+      view, and decision 21 is about that link.
+
+    Two knock-ons. The cheap `unchanged` poll reply has to carry `now`'s
+    position forward by hand, since it is not the full payload and position
+    is the one field that moves without bumping `generation`. And the
+    transport bar falls back to `label` when `subtitle` is empty: it has no
+    kicker of its own, and a station with no ICY title yet and a Music
+    Assistant stream whose name is already the title would otherwise not say
+    where the audio was coming from.
+
 ## Conventions
 
 - Comments explain *why*, not what. The non-obvious constraints above are
@@ -696,6 +745,12 @@ Each of these cost real debugging. They look arbitrary; they aren't.
   `{e:#}` too. Without the chain, a refused connection arrives as "error
   sending request for url (...)" — which reads as a bug in our request
   rather than a server that moved.
+- Anything that asks *what is playing* reads `now` (decision 29), not the
+  three modes under it. Reading them directly is how a reader ends up with
+  the precedence wrong, or showing a queue that Music Assistant interrupted.
+  Reach past it only for something genuinely specific to one mode — a
+  rating, lyrics, the queue drawer — and the page marks those by going
+  through `nowTrack()`.
 - Anything applied per sample belongs in `fill_samples`, which both the
   queue and the radio loop call. They each had their own copy of it, which
   meant volume existed twice; an equaliser or a loudness gain written into
@@ -737,6 +792,12 @@ the lengths and offsets are the thing most likely to be broken by an edit
 that looks harmless. The framing asymmetry in decision 25 is the one to
 watch — `an_unknown_opcode_is_skipped_by_its_length` fails loudly where a
 four-byte error would otherwise present as the server talking nonsense.
+
+`now_tests` covers the derived shape of decision 29. The precedence between
+the three modes has to match the order the player thread hands the audio
+device over in, and the two modes that report no position are the ones a
+reader is most likely to get wrong — from outside they look like ordinary
+playback. It is all pure derivation: no network, no audio device.
 
 `settings_tests` compares `Settings::default()` against an empty JSON
 object. A derived `Default` gives `false` where a field's serde default is
@@ -955,6 +1016,34 @@ Roughly in priority order.
   read in the player thread plus a new starvation path, and it would cost
   the pre-playback truncation retry in decision 6. Revisit if the daemon
   ever runs somewhere with much slower networking.
+
+- **Splitting this into two daemons** — a Plex player and a separate
+  SlimProto client. Considered because the modes look independent from
+  outside. They are not: what they share is a physical device, not code
+  convenience.
+
+  `audio::open` holds one PCM, and two processes both wanting it resolve in
+  one of two bad ways depending on whether that box's `default` goes through
+  dmix — which is unmeasured on the Buildroot image. If it does not, the
+  second daemon fails to open and reads as a dead audio device. If it does,
+  the two play *simultaneously* rather than handing over, so Music Assistant
+  talks over a Plex track. Under one daemon that question never comes up: a
+  `SlimCmd::Play` arriving mid-track breaks out and hands the device on, and
+  decision 29 is the order it does that in.
+
+  It would also mean a second copy of the equaliser, the volume law, the
+  clamp and the meter, or no meter on Music Assistant playback at all --
+  the thing this file's conventions forbid, and the reason SlimProto cost
+  almost no DSP. And two volumes, with decision 27's rule (the server's
+  `audg` is remembered, not applied, unless the server is what is playing)
+  having nothing to apply to. Roadmap item 5 sharpens it: the ALSA mixer is
+  also one shared resource.
+
+  The case that would justify it is a SlimProto player on a machine with no
+  Plex at all. That is a separate product rather than a second daemon here,
+  and it would start by extracting the shared pipeline (`audio.rs`,
+  `fill_samples`, the equaliser, the meter, `RadioStream`/`RadioReader`) into
+  a crate both binaries depend on — never by duplicating it.
 
 - **DLNA/UPnP renderer.** It would add Home Assistant's native `dlna_dmr`
   and any UPnP controller, and it is the one route that needs no
