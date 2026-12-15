@@ -403,7 +403,13 @@ Each of these cost real debugging. They look arbitrary; they aren't.
 
     That list is also what Home Assistant's Plex integration builds its
     `media_player` entities from, so this is what makes the player reach
-    Home Assistant at all.
+    Home Assistant at all — and it is what makes the entity *survive* going
+    idle. HA's `force_idle` drops a client only when its `player_source` is
+    `"session"`, meaning one it noticed because something was streaming. A
+    client that is in `/clients` is sourced `"GDM"` or `"PMS"` instead, and
+    stays available with nothing playing. That is the difference between
+    being able to *start* playback from Home Assistant and only being able
+    to control playback that is already running.
 
     The roadmap called this "UDP broadcast on 32410-32414", which is three
     jobs in one range. What a live Plexamp 4.50.20 and PMS 1.43.6 actually
@@ -857,8 +863,10 @@ much. Checks that catch most regressions:
   then `curl -H "X-Plex-Token: ..." http://PMS:32400/clients` must list it
   within about ten seconds, beside any other player on the LAN. In Home
   Assistant, press `button.scan_clients` and confirm a `media_player` entity
-  appears — HA only keeps entities for clients that are actively streaming,
-  so start something first. Stop the daemon and confirm it drops out again.
+  appears, and that it is still there with nothing playing — being in
+  `/clients` is what sources it as `"GDM"` rather than `"session"`, and only
+  a session-sourced entity goes unavailable when playback stops (decision
+  24). Stop the daemon and confirm it drops out again.
 - Point `server_url` at an address with nothing on it and start up. It must
   report the failure, find the real server by GDM, say it is using it for
   this run, and then browse normally — with `config.json` unchanged. Then do
